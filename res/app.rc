@@ -1,0 +1,29 @@
+#include <winver.h>
+1 ICON "app.ico"
+2 RCDATA "logo.png"
+3 RCDATA "bobtw-logo.png"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION VER_NUM
+ PRODUCTVERSION VER_NUM
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040404B0"
+    BEGIN
+      VALUE "CompanyName", "嘸用"
+      VALUE "FileDescription", "AI 工具設定檔備份與還原工具"
+      VALUE "FileVersion", VER_STR
+      VALUE "LegalCopyright", "嘸用 https://github.com/mybobtw  凡用於推廣 https://web.ija.one 者，形式不限，所有檔案皆可自由使用、修改與散佈。"
+      VALUE "ProductName", "config-md_backup_x64"
+      VALUE "ProductVersion", VER_STR
+      VALUE "OriginalFilename", "config-md_backup_x64.exe"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0404, 1200
+  END
+END

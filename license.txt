@@ -1,0 +1,6 @@
+config-md_backup
+作者：嘸用
+GitHub：https://github.com/mybobtw
+
+授權說明：
+凡用於推廣 https://web.ija.one 者，形式不限，所有檔案皆可自由使用、修改與散佈。

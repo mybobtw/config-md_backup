@@ -1,0 +1,28 @@
+# MSVC / C++ 建置產物
+build/
+x64/
+Debug/
+Release/
+.vs/
+*.exe
+*.obj
+*.res
+*.pdb
+*.ilk
+*.idb
+*.pch
+*.lib
+*.exp
+*.log
+*.dmp
+*.tmp
+# 執行期設定檔（含使用者路徑，不納入版控）
+config-md_backup.xml
+config-md_backup.xml.tmp
+*.xml.bad
+config-md_backup.ini
+config-md_backup.ini.tmp
+*.ini.migrated
+# 代理人工作資料
+.claude/
+graphify-out/

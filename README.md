@@ -1,0 +1,68 @@
+<p align="center"><img src="res/logo.png" width="128" alt="config-md_backup"></p>
+
+# config-md_backup
+
+Windows x64 桌面工具：一鍵備份與還原 AI 工具的設定檔（Claude、Antigravity、Gemini CLI、VS Code，以及專案根目錄／Manus 自訂工作區）。
+
+## 功能
+
+- 「日誌」頁上方的環境檢查表格（狀態／檢查項目／結果／修正指令，可複製）列出全部檢查項目與結果（OS 版本、資料夾權限、磁碟空間、OneDrive、各程式是否安裝），問題附修正指令。
+- 自動偵測相關程式是否已安裝（啟發式、唯讀），未偵測到的群組預設不勾選，仍可手動勾選。
+- 備份 .md／.json／.env 與 skills／agents／commands 等目錄，保留相對目錄結構；不存在的路徑自動略過，日誌顯示成功／略過／失敗明細。
+- 輸出為時間戳記資料夾或 .7z 壓縮檔（預設 7z，呼叫外部 7-Zip 的 `7z.exe`）；可設定保留份數。舊版 .zip 備份仍可還原。
+- 一鍵還原：還原到原始位置或指定資料夾；PC 上已存在的同名檔案不覆蓋，而是先更名為 `<原檔名>.bak_YYYYMMDD_HHMMSS` 再寫入（不再建立快照；`.bak_` 檔案不會自動刪除，需自行清理）；拒絕不安全路徑。
+- 每日／每週排程、系統匣常駐、開機自動啟動（`--tray`）。
+- 備份頁偵測清單依群組著色（Claude 橘、Antigravity 藍、Gemini CLI 綠、VS Code 紫、專案灰）。
+- GUI：全域 14px 字型，備份（藍）／還原（綠）／排程（橘）／日誌（紫）／關於（灰）色彩區分。
+
+## 備份範圍
+
+| 群組 | 路徑 |
+|---|---|
+| Claude | `%USERPROFILE%\.claude\{settings.json,CLAUDE.md,skills,agents,commands}`、`%USERPROFILE%\.claude.json`、`C:\Program Files\ClaudeCode\{managed-settings.json,managed-settings.d}` |
+| Antigravity | `%USERPROFILE%\.gemini\{AGENTS.md,GEMINI.md,config,antigravity\skills,antigravity-cli\skills,skills}` |
+| Gemini CLI | `%USERPROFILE%\.gemini\{settings.json,.env}`、`C:\ProgramData\gemini-cli` |
+| VS Code | `%APPDATA%\Code\User\{settings.json,keybindings.json,mcp.json,snippets,prompts}`（不含 extensions 與 state.vscdb） |
+| 專案根目錄 | `CLAUDE.md`、`CLAUDE.local.md`、`AGENTS.md`、`GEMINI.md`、`.mcp.json`、`.claude\`、`.agents\`、`.agent\`、`.gemini\`、`.vscode\`、`.github\copilot-instructions.md` |
+
+## 建置（MSVC x64）
+
+```bat
+build.bat          :: 建置 build\config-md_backup_x64.exe
+build.bat test     :: 編譯並執行 tests\engine_test.cpp（結束碼 = 失敗數）
+build.bat lint     :: /analyze 靜態分析
+build.bat deps     :: 檢查 x64 與無 vcruntime／msvcp／ucrt 相依
+```
+
+需要 Visual Studio（含 C++ x64 工具）。不需數位簽章。以 `/MT` 靜態連結，執行時不需安裝 VC++ 可轉散布套件。
+
+## 外部相依：7-Zip
+7z 備份與還原 .7z 需要 7-Zip 的命令列 `7z.exe`（資料夾格式與舊版 .zip 還原不需要）。程式依序尋找：登錄 `HKLM`／`HKCU` 的 `Software\7-Zip` 的 `Path64`／`Path` → `%ProgramFiles%\7-Zip\7z.exe` → PATH。找不到時「日誌」頁環境檢查表格顯示問題與安裝指令：
+
+```
+winget install --id 7zip.7zip -e
+```
+
+## 執行
+
+```bat
+build\config-md_backup_x64.exe            :: 開啟主視窗
+build\config-md_backup_x64.exe --tray     :: 啟動後隱藏在系統匣（開機自動啟動使用）
+build\config-md_backup_x64.exe --smoke    :: 無視窗自我測試（假環境，印出 smoke ok，結束碼 0/1）
+```
+
+設定檔 `config-md_backup.xml`（UTF-8 XML，使用 Windows 內建 XmlLite；舊版 `config-md_backup.ini` 首次啟動時自動匯入並更名為 `.ini.migrated`）與記錄檔 `config-md_backup.log`（5MB 輪替）放在執行檔旁；該資料夾不可寫入時改放 `%LOCALAPPDATA%\config-md_backup`。預設備份目的地為 `%USERPROFILE%\config-md_backup`。
+
+## 安全提醒
+
+備份內含 `.env` 的 API 金鑰與帳號資訊（例如 `.claude.json`）。**請勿把備份目的地放在 OneDrive 或其他雲端同步資料夾**，並妥善保管備份檔。
+
+## 文件
+
+`docs\spec.md`（規格）、`docs\usage.md`（使用說明）、`docs\testing.md`（測試）、`docs\changelog.md`（變更記錄）。
+
+## 作者與授權
+
+- 作者：嘸用
+- GitHub：https://github.com/mybobtw
+- 授權：凡用於推廣 https://web.ija.one 者，形式不限，所有檔案皆可自由使用、修改與散佈。（見 `license.txt`）
