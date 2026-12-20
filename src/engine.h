@@ -1,4 +1,4 @@
-// 備份引擎（無 UI）：來源建構、備份、還原、排程數學、安裝偵測
+// 備份引擎（無 UI）：來源建構、備份、還原、安裝偵測
 #pragma once
 #include <windows.h>
 #include <atomic>
@@ -131,13 +131,5 @@ int PruneOld(const wstring& destDir, int keep);
 enum class BackupKind { Folder, SevenZip, Zip };
 struct BackupInfo { wstring path, name; BackupKind kind = BackupKind::Folder; wstring time; uint64_t size = 0; };
 vector<BackupInfo> ListBackups(const wstring& destDir);
-
-// ---- 排程數學（皆為「本機時間」的 FILETIME 數值，100ns 單位）----
-struct Sched { int mode = 0; int weekday = 0; int hh = 2; int mm = 0; };   // mode 0 每日 / 1 每週；weekday 0 = 週日
-uint64_t LocalNow();
-uint64_t LatestSlot(const Sched& s, uint64_t now);       // <= now 的最近一個時段
-uint64_t NextSlot(const Sched& s, uint64_t now);         // > now 的第一個時段
-bool SchedDue(const Sched& s, uint64_t now, uint64_t lastRun);
-wstring FmtLocal(uint64_t t);                            // YYYY-MM-DD HH:MM
 
 }   // namespace cb

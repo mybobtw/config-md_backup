@@ -4,6 +4,9 @@
 
 namespace cb {
 
+// 排程頁預填值（僅供介面顯示；實際排程由 Windows 工作排程器執行）。mode 0 每日 / 1 每週；weekday 0 = 週日
+struct Sched { int mode = 0; int weekday = 0; int hh = 2; int mm = 0; };
+
 struct Settings {
     bool groups[kGroupCount] = { true, true, true, true, true };
     bool haveGroups = false;                  // 設定檔內是否已有使用者的群組選擇（第一次執行為 false）
@@ -12,7 +15,7 @@ struct Settings {
     wstring exclude = L"node_modules;.git;__pycache__;.venv;worktrees";   // 以 ; 分隔
     bool sevenZip = true;                     // true = 7z、false = 資料夾
     int keep = 0;                             // 0..9999
-    Sched sched; bool schedEn = false; uint64_t lastRun = 0;
+    Sched sched;                              // 舊版 enabled／last 屬性讀入時忽略
 };
 
 const int kMaxProjects = 99;

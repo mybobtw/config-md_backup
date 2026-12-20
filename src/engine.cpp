@@ -1169,36 +1169,4 @@ vector<BackupInfo> ListBackups(const wstring& destDir) {
     return out;
 }
 
-// ================= 排程數學 =================
-static const uint64_t kMin = 600000000ULL, kDay = 864000000000ULL;
-
-uint64_t LocalNow() {
-    SYSTEMTIME st; GetLocalTime(&st);
-    FILETIME f; SystemTimeToFileTime(&st, &f);
-    return FtU64(f);
-}
-
-uint64_t LatestSlot(const Sched& s, uint64_t now) {
-    uint64_t dayStart = now - now % kDay;
-    uint64_t today = dayStart + (uint64_t(s.hh) * 60 + uint64_t(s.mm)) * kMin;
-    if (s.mode == 0) return now >= today ? today : today - kDay;
-    uint64_t dow = (now / kDay + 1) % 7;               // 1601-01-01 為週一
-    uint64_t back = (dow + 7 - uint64_t(s.weekday % 7)) % 7;
-    uint64_t slot = today - back * kDay;
-    if (slot > now) slot -= 7 * kDay;
-    return slot;
-}
-
-uint64_t NextSlot(const Sched& s, uint64_t now) { return LatestSlot(s, now) + (s.mode == 0 ? kDay : 7 * kDay); }
-
-bool SchedDue(const Sched& s, uint64_t now, uint64_t lastRun) { return lastRun < LatestSlot(s, now); }
-
-wstring FmtLocal(uint64_t t) {
-    if (t == 0) return L"（無）";
-    FILETIME f = U64Ft(t); SYSTEMTIME st;
-    if (!FileTimeToSystemTime(&f, &st)) return L"（無）";
-    wchar_t b[40]; swprintf_s(b, L"%04d-%02d-%02d %02d:%02d", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
-    return b;
-}
-
 }   // namespace cb

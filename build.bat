@@ -19,7 +19,7 @@ call "%VCV%" >nul 2>nul || exit /b 1
 
 if not exist build mkdir build
 set CFLAGS=/nologo /EHsc /O2 /MT /W4 /WX /sdl /guard:cf /utf-8 /std:c++17 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_WIN32_WINNT=0x0A00 /DWINVER=0x0A00
-set SRCS=src\zip.cpp src\engine.cpp src\settings.cpp
+set SRCS=src\zip.cpp src\engine.cpp src\settings.cpp src\task.cpp src\headless.cpp
 
 if /i "%MODE%"=="test" goto :test
 if /i "%MODE%"=="lint" goto :lint

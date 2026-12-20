@@ -67,9 +67,8 @@ std::string BuildSettingsXml(const Settings& s) {
     End();
     End();   // backup
     Start(L"schedule");
-    Attr(L"enabled", s.schedEn ? L"1" : L"0"); Attr(L"mode", s.sched.mode ? L"weekly" : L"daily");
+    Attr(L"mode", s.sched.mode ? L"weekly" : L"daily");
     Attr(L"day", std::to_wstring(s.sched.weekday)); Attr(L"hour", std::to_wstring(s.sched.hh)); Attr(L"minute", std::to_wstring(s.sched.mm));
-    Attr(L"last", std::to_wstring(s.lastRun));
     End();
     End();   // config
     C(w->WriteEndDocument());
@@ -107,12 +106,10 @@ bool ParseSettingsXml(const std::string& xml, Settings& s) {
             t.haveGroups = true;
             for (int i = 0; i < kGroupCount; i++) if (n == kGroupAttr[i]) t.groups[i] = ParseBool(v);
         } else if (el == L"config/schedule") {
-            if (n == L"enabled") t.schedEn = ParseBool(v);
-            else if (n == L"mode") t.sched.mode = (v == L"weekly" || v == L"1") ? 1 : 0;
+            if (n == L"mode") t.sched.mode = (v == L"weekly" || v == L"1") ? 1 : 0;
             else if (n == L"day") t.sched.weekday = ClampInt(v, 0, 6);
             else if (n == L"hour") t.sched.hh = ClampInt(v, 0, 23);
             else if (n == L"minute") t.sched.mm = ClampInt(v, 0, 59);
-            else if (n == L"last") t.lastRun = _wcstoui64(v.c_str(), nullptr, 10);
         }
     };
     auto onEnd = [&](const wstring& el) {
@@ -186,12 +183,10 @@ bool ParseSettingsIni(const std::string& utf8, Settings& s) {
             s.haveGroups = true;
             for (int i = 0; i < kGroupCount && static_cast<size_t>(i) < v.size(); i++) s.groups[i] = v[static_cast<size_t>(i)] == L'1';
         } else if (k == L"project") AddProject(s, v);
-        else if (k == L"sched_en") s.schedEn = _wtoi(v.c_str()) != 0;
         else if (k == L"sched_mode") s.sched.mode = _wtoi(v.c_str()) ? 1 : 0;
         else if (k == L"sched_day") s.sched.weekday = ClampInt(v, 0, 6);
         else if (k == L"sched_hh") s.sched.hh = ClampInt(v, 0, 23);
         else if (k == L"sched_mm") s.sched.mm = ClampInt(v, 0, 59);
-        else if (k == L"sched_last") s.lastRun = _wcstoui64(v.c_str(), nullptr, 10);
     }
     return true;
 }

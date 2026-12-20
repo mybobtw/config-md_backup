@@ -2,6 +2,10 @@
 // 所有檔案操作都在 %TEMP% 下的假環境中進行，不會碰到真實設定
 #include "../src/engine.h"
 #include "../src/settings.h"
+#include "../src/task.h"
+#include "../src/headless.h"
+#include <thread>
+#include <atomic>
 #include <winioctl.h>
 #include <cstdio>
 #include <cstdlib>
@@ -96,13 +100,6 @@ static bool NoLeftover(const wstring& dir, const wchar_t* pat) {
     FindClose(h);
     return false;
 }
-static uint64_t MkT(int y, int mo, int d, int hh, int mm) {
-    SYSTEMTIME st{}; st.wYear = static_cast<WORD>(y); st.wMonth = static_cast<WORD>(mo); st.wDay = static_cast<WORD>(d);
-    st.wHour = static_cast<WORD>(hh); st.wMinute = static_cast<WORD>(mm);
-    FILETIME f; SystemTimeToFileTime(&st, &f);
-    return (uint64_t(f.dwHighDateTime) << 32) | f.dwLowDateTime;
-}
-
 // ---------- 單元測試 ----------
 static void U1() {
     g_cur = L"U1";
@@ -237,36 +234,6 @@ static void U5() {
     CHECK(!ParseManifest("cfgbak\t1\r\nroot\ta\tabs\tC:\\x\r\nroot\tA\thome\tC:\\y\r\n", o, err));  // 前綴重複
     CHECK(!ParseManifest("cfgbak\t1\r\nzzz\t1\r\n", o, err));
     CHECK(ParseManifest("cfgbak\t1\n", o, err));
-}
-
-static void U6() {
-    g_cur = L"U6";
-    Sched d; d.mode = 0; d.hh = 2; d.mm = 0;
-    uint64_t now = MkT(2024, 1, 3, 1, 0);   // 2024-01-03 是週三
-    CHECK(LatestSlot(d, now) == MkT(2024, 1, 2, 2, 0));
-    CHECK(NextSlot(d, now) == MkT(2024, 1, 3, 2, 0));
-    now = MkT(2024, 1, 3, 3, 0);
-    CHECK(LatestSlot(d, now) == MkT(2024, 1, 3, 2, 0));
-    CHECK(NextSlot(d, now) == MkT(2024, 1, 4, 2, 0));
-    CHECK(LatestSlot(d, MkT(2024, 1, 3, 2, 0)) == MkT(2024, 1, 3, 2, 0));
-    CHECK(SchedDue(d, now, MkT(2024, 1, 2, 2, 0)));
-    CHECK(!SchedDue(d, now, MkT(2024, 1, 3, 2, 0)));
-    CHECK(!SchedDue(d, now, MkT(2024, 1, 3, 2, 30)));
-    Sched w; w.mode = 1; w.hh = 2; w.mm = 0;
-    now = MkT(2024, 1, 3, 10, 0);
-    w.weekday = 1;
-    CHECK(LatestSlot(w, now) == MkT(2024, 1, 1, 2, 0));
-    CHECK(NextSlot(w, now) == MkT(2024, 1, 8, 2, 0));
-    w.weekday = 0;
-    CHECK(LatestSlot(w, now) == MkT(2023, 12, 31, 2, 0));
-    w.weekday = 3; w.hh = 12;
-    CHECK(LatestSlot(w, now) == MkT(2023, 12, 27, 12, 0));
-    w.hh = 9;
-    CHECK(LatestSlot(w, now) == MkT(2024, 1, 3, 9, 0));
-    w.weekday = 6; w.hh = 2;
-    CHECK(LatestSlot(w, now) == MkT(2023, 12, 30, 2, 0));
-    CHECK(SchedDue(w, now, MkT(2023, 12, 20, 0, 0)));
-    CHECK(!SchedDue(w, now, MkT(2023, 12, 31, 0, 0)));
 }
 
 static void U7() {
@@ -827,14 +794,15 @@ static void S1() {   // 特殊字元往返
     a.dest = L"D:\\備份 & <測試> \"q\" 'a'"; a.keep = 12; a.sevenZip = false; a.haveGroups = true;
     a.groups[0] = false; a.groups[3] = false; a.exclude = L"node_modules;a&b;中文";
     a.projects = { L"C:\\專案\\a&b<c>", L"D:\\x \"y\" 'z'", L"E:\\plain" };
-    a.schedEn = true; a.sched.mode = 1; a.sched.weekday = 6; a.sched.hh = 23; a.sched.mm = 59; a.lastRun = 133000000000000000ULL;
+    a.sched.mode = 1; a.sched.weekday = 6; a.sched.hh = 23; a.sched.mm = 59;
     std::string x = BuildSettingsXml(a);
     CHECK(x.compare(0, 5, "<?xml") == 0 && x.find("encoding=\"utf-8\"") != std::string::npos);
     Settings b = Defaults();
     CHECK(ParseSettingsXml(x, b));
     CHECK(b.dest == a.dest && b.keep == 12 && !b.sevenZip && b.haveGroups && !b.groups[0] && b.groups[1] && b.groups[2] && !b.groups[3] && b.groups[4]);
     CHECK(b.exclude == a.exclude && b.projects == a.projects);
-    CHECK(b.schedEn && b.sched.mode == 1 && b.sched.weekday == 6 && b.sched.hh == 23 && b.sched.mm == 59 && b.lastRun == a.lastRun);
+    CHECK(b.sched.mode == 1 && b.sched.weekday == 6 && b.sched.hh == 23 && b.sched.mm == 59);
+    CHECK(x.find("enabled") == std::string::npos && x.find("last=") == std::string::npos);   // 不再寫入舊的 enabled／last 屬性
     // 檔案往返（原子寫入）
     wstring p = g_root + L"\\set\\config-md_backup.xml"; MkDirs(g_root + L"\\set");
     DWORD e = 0; CHECK(SaveSettings(p, a, e)); CHECK(!Has(p + L".tmp"));
@@ -846,9 +814,9 @@ static void S2() {   // 缺少元素 → 預設值；未知元素／屬性忽略
     Settings s = Defaults();
     CHECK(ParseSettingsXml("<config version=\"1\"/>", s));
     Settings d = Defaults();
-    CHECK(s.dest == d.dest && s.keep == 0 && s.sevenZip && !s.haveGroups && s.projects.empty() && s.exclude == d.exclude && !s.schedEn && s.sched.hh == 2);
+    CHECK(s.dest == d.dest && s.keep == 0 && s.sevenZip && !s.haveGroups && s.projects.empty() && s.exclude == d.exclude && s.sched.hh == 2);
     Settings t = Defaults();
-    CHECK(ParseSettingsXml("<config><zzz a='1'><y/></zzz><backup foo='bar' keep='5'><unknown/><groups claude='0' extra='1'/></backup><schedule hour='7' x='y'/></config>", t));
+    CHECK(ParseSettingsXml("<config><zzz a='1'><y/></zzz><backup foo='bar' keep='5'><unknown/><groups claude='0' extra='1'/></backup><schedule hour='7' x='y' enabled='1' last='123'/></config>", t));   // 舊屬性 enabled／last 被忽略
     CHECK(t.keep == 5 && t.haveGroups && !t.groups[0] && t.groups[1] && t.sched.hh == 7 && t.dest == d.dest);
     Settings u = Defaults();
     CHECK(ParseSettingsXml("<config><backup><exclude/></backup></config>", u) && u.exclude.empty());   // 明確空白 = 不排除
@@ -888,7 +856,7 @@ static void S6() {   // ini 遷移
     Settings s = Defaults(); wstring logged;
     CHECK(LoadSettings(xp, ip, s, [&](const wstring& m) { logged = m; }) == LoadResult::Migrated);
     CHECK(s.dest == L"D:\\\x5099\x4efd" && s.sevenZip && s.exclude == L"a;b" && s.keep == 4 && s.haveGroups && s.groups[0] && !s.groups[1] && s.groups[2] && s.groups[3] && !s.groups[4]);
-    CHECK(s.projects.size() == 2 && s.schedEn && s.sched.mode == 1 && s.sched.weekday == 2 && s.sched.hh == 9 && s.sched.mm == 30 && s.lastRun == 777);
+    CHECK(s.projects.size() == 2 && s.sched.mode == 1 && s.sched.weekday == 2 && s.sched.hh == 9 && s.sched.mm == 30);
     CHECK(Has(xp) && !Has(ip) && Has(ip + L".migrated") && !logged.empty());
     Settings s2 = Defaults(); CHECK(LoadSettings(xp, ip, s2, nullptr) == LoadResult::Ok && s2.dest == s.dest && s2.projects == s.projects && s2.sched.hh == 9);
     // folder 與舊 zip=0
@@ -900,7 +868,7 @@ static void S7() {   // 超出範圍數值夾限
     g_cur = L"S7";
     Settings s = Defaults();
     CHECK(ParseSettingsXml("<config><backup keep='99999'/><schedule mode='9' day='-5' hour='99' minute='-1' last='abc' enabled='maybe'/></config>", s));
-    CHECK(s.keep == 9999 && s.sched.mode == 0 && s.sched.weekday == 0 && s.sched.hh == 23 && s.sched.mm == 0 && s.lastRun == 0 && !s.schedEn);
+    CHECK(s.keep == 9999 && s.sched.mode == 0 && s.sched.weekday == 0 && s.sched.hh == 23 && s.sched.mm == 0);
     Settings t = Defaults();
     CHECK(ParseSettingsXml("<config><backup keep='-3'/><schedule day='7' hour='24' minute='60'/></config>", t));
     CHECK(t.keep == 0 && t.sched.weekday == 6 && t.sched.hh == 23 && t.sched.mm == 59);
@@ -908,6 +876,128 @@ static void S7() {   // 超出範圍數值夾限
     for (int i = 0; i < 150; i++) many += "<project>C:\\p" + std::to_string(i) + "</project>";
     many += "</projects></backup></config>";
     Settings u = Defaults(); CHECK(ParseSettingsXml(many, u) && u.projects.size() == static_cast<size_t>(kMaxProjects));
+}
+
+// ---------- Windows 工作排程器與 --backup（T／H 系列） ----------
+static void T1() {   // 工作 XML：逸出、每日／每週、必要設定
+    g_cur = L"T1";
+    TaskSpec t; t.sched.mode = 0; t.sched.hh = 7; t.sched.mm = 5; t.startDate = L"2026-12-20";
+    t.exePath = L"C:\\Program Files\\a&b <x>\\config-md_backup_x64.exe"; t.workDir = L"C:\\Program Files\\a&b <x>"; t.userId = L"PC\\使用者 'q'";
+    wstring x = BuildTaskXml(t);
+    CHECK(x.find(L"<URI>\\config-md_backup</URI>") != wstring::npos && x.find(L"<Description>AI 工具設定檔備份") != wstring::npos);
+    CHECK(x.find(L"<StartBoundary>2026-12-20T07:05:00</StartBoundary>") != wstring::npos);
+    CHECK(x.find(L"<ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>") != wstring::npos && x.find(L"ScheduleByWeek") == wstring::npos);
+    CHECK(x.find(L"<Command>C:\\Program Files\\a&amp;b &lt;x&gt;\\config-md_backup_x64.exe</Command>") != wstring::npos);
+    CHECK(x.find(L"<Arguments>--backup</Arguments>") != wstring::npos && x.find(L"<WorkingDirectory>C:\\Program Files\\a&amp;b &lt;x&gt;</WorkingDirectory>") != wstring::npos);
+    CHECK(x.find(L"<UserId>PC\\使用者 &apos;q&apos;</UserId>") != wstring::npos);
+    CHECK(x.find(L"<StartWhenAvailable>true</StartWhenAvailable>") != wstring::npos && x.find(L"<DisallowStartIfOnBatteries>false") != wstring::npos &&
+          x.find(L"<StopIfGoingOnBatteries>false") != wstring::npos && x.find(L"<ExecutionTimeLimit>PT2H<") != wstring::npos &&
+          x.find(L"<MultipleInstancesPolicy>IgnoreNew<") != wstring::npos && x.find(L"<LogonType>InteractiveToken<") != wstring::npos &&
+          x.find(L"<RunLevel>LeastPrivilege<") != wstring::npos && x.find(L"version=\"1.2\"") != wstring::npos);
+    t.sched.mode = 1; t.sched.weekday = 1; t.sched.hh = 23; t.sched.mm = 59;
+    wstring w = BuildTaskXml(t);
+    CHECK(w.find(L"<DaysOfWeek><Monday /></DaysOfWeek>") != wstring::npos && w.find(L"T23:59:00") != wstring::npos && w.find(L"ScheduleByDay") == wstring::npos);
+    TaskStatus st; CHECK(ParseTaskXml(w, st) && st.haveTrigger && st.trigger.mode == 1 && st.trigger.weekday == 1 && st.trigger.hh == 23 && st.trigger.mm == 59);
+    TaskStatus d; CHECK(ParseTaskXml(x, d) && d.trigger.mode == 0 && d.trigger.hh == 7 && d.trigger.mm == 5);
+    TaskStatus bad; CHECK(!ParseTaskXml(L"<Task></Task>", bad) && !bad.haveTrigger);
+    // UTF-16 LE + BOM 檔案
+    wstring p = g_root + L"\\task.xml"; DWORD e = 0; CHECK(WriteTaskXmlFile(p, x, e));
+    std::string raw = GetFile(p); CHECK(raw.size() == 2 + x.size() * 2 && static_cast<uint8_t>(raw[0]) == 0xFF && static_cast<uint8_t>(raw[1]) == 0xFE);
+    CHECK(XmlEscape(L"a&b<c>\"d\"'e'") == L"a&amp;b&lt;c&gt;&quot;d&quot;&apos;e&apos;");
+    CHECK(DescribeTrigger(w.empty() ? Sched() : st.trigger) == L"每週 週一 23:59" && DescribeTrigger(d.trigger) == L"每日 07:05");
+}
+static void T2() {   // schtasks 輸出解析（中／英文標籤、失敗時保留原始行）、上次結果
+    g_cur = L"T2";
+    TaskStatus a; ParseTaskList(L"主機名稱:      PC\r\n工作名稱:      \\config-md_backup\r\n下次執行時間:  2026/12/21 上午 02:00:00\r\n狀態:          就緒\r\n上次執行時間:  1999/11/30 上午 12:00:00\r\n上次結果:      267011\r\n", a);
+    CHECK(a.nextRun == L"2026/12/21 上午 02:00:00" && a.lastRunTime == L"1999/11/30 上午 12:00:00" && a.lastResult == L"267011" && a.raw.empty());
+    TaskStatus b; ParseTaskList(L"HostName:      PC\r\nNext Run Time: 12/21/2026 2:00:00 AM\r\nLast Result:   0\r\n", b);
+    CHECK(b.nextRun == L"12/21/2026 2:00:00 AM" && b.lastResult == L"0");
+    TaskStatus c; ParseTaskList(L"完全不認得的輸出\r\nfoo\r\n", c);
+    CHECK(c.nextRun.empty() && c.lastResult.empty() && c.raw.find(L"完全不認得的輸出") != wstring::npos);
+    CHECK(DescribeLastResult(L"0") == L"0（成功）" && DescribeLastResult(L"267011") == L"267011（尚未執行過）" && DescribeLastResult(L"abc") == L"abc" && DescribeLastResult(L"-2147024894").find(L"0x80070002") != wstring::npos);
+}
+static void T3() {   // CreateProcessW 執行器：結束碼、輸出、逾時、拒絕含引號的路徑
+    g_cur = L"T3";
+    wchar_t sys[MAX_PATH]; GetSystemDirectoryW(sys, MAX_PATH);
+    wstring cmd = wstring(sys) + L"\\cmd.exe";
+    ProcResult r = RunProcess(cmd, L"/c echo hello& exit 7");
+    CHECK(r.started && !r.timedOut && r.exitCode == 7 && r.out.find(L"hello") != wstring::npos);
+    ProcResult t = RunProcess(wstring(sys) + L"\\ping.exe", L"-n 20 127.0.0.1", 600);
+    CHECK(t.started && t.timedOut);
+    CHECK(!RunProcess(L"C:\\a\"b\\x.exe", L"").started);
+    CHECK(!RunProcess(L"C:\\no_such_dir\\x.exe", L"").started);
+    CHECK(!SchtasksPath().empty() && Has(SchtasksPath()));
+    TaskStatus q = QueryTask(L"bad name&calc");   // 非法名稱：不執行任何程序
+    CHECK(!q.queried && !q.exists);
+}
+static Settings HeadlessSettings(const Fake& f, const wstring& dest) {
+    Settings s = Defaults(); s.dest = dest; s.sevenZip = false; s.keep = 0; s.haveGroups = true; s.projects = { f.proj }; s.exclude = L"node_modules";
+    return s;
+}
+static void H1() {   // --backup 本體：成功／清理／目的地無效／7z 缺少／互斥／部分失敗
+    g_cur = L"H1";
+    Fake f = MakeFake(g_root + L"\\hl", true);
+    wstring dest = g_root + L"\\hldest"; vector<wstring> logs;
+    auto lg = [&](const wstring& m) { logs.push_back(m); };
+    wstring mx = L"Local\\config-md_backup_test_" + std::to_wstring(GetCurrentProcessId());
+    Settings s = HeadlessSettings(f, dest);
+    CHECK(RunHeadlessBackup(f.env, s, mx.c_str(), lg) == kExitOk);
+    CHECK(ListBackups(dest).size() == 1);
+    bool done = false; for (auto& m : logs) if (m.find(L"--backup 完成") != wstring::npos) done = true;
+    CHECK(done);
+    // keep=1 清理舊備份（等一秒讓時間戳不同）
+    Sleep(1100);
+    s.keep = 1; CHECK(RunHeadlessBackup(f.env, s, mx.c_str(), lg) == kExitOk && ListBackups(dest).size() == 1);
+    // 目的地無效
+    Settings bad = s; bad.dest = L"relative\\dir";
+    CHECK(RunHeadlessBackup(f.env, bad, mx.c_str(), lg) == kExitFatal);
+    // 7z 格式但找不到 7z.exe
+    Settings z = s; z.sevenZip = true; SevenZipHooks none; none.useRegistry = false;
+    none.fileExists = [](const wstring&) { return false; }; none.searchPath = [](const wstring&) { return wstring(); };
+    logs.clear();
+    CHECK(RunHeadlessBackup(f.env, z, mx.c_str(), lg, none) == kExitFatal);
+    bool miss = false; for (auto& m : logs) if (m.find(L"7z.exe") != wstring::npos) miss = true;
+    CHECK(miss);
+    // 沒有任何來源 → 致命
+    Fake empty = MakeFake(g_root + L"\\hl_empty", false);
+    Settings none2 = HeadlessSettings(empty, g_root + L"\\hldest2"); none2.projects.clear();
+    CHECK(RunHeadlessBackup(empty.env, none2, mx.c_str(), lg) == kExitFatal);
+    // 另一個工作持有互斥鎖（以另一個執行緒持有）→ 3
+    std::atomic<int> state{0};
+    std::thread th([&]() { JobLock l(mx.c_str()); state = l.acquired() ? 1 : -1; while (state == 1) Sleep(10); });
+    while (state == 0) Sleep(10);
+    CHECK(state == 1 && RunHeadlessBackup(f.env, s, mx.c_str(), lg) == kExitBusy);
+    state = 2; th.join();
+    CHECK(RunHeadlessBackup(f.env, s, mx.c_str(), lg) == kExitOk);   // 釋放後可再執行
+    // 部分檔案被鎖定 → 1
+    wstring locked = f.env.home + L"\\.claude\\settings.json";
+    HANDLE h = CreateFileW(LongPath(locked).c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    CHECK(h != INVALID_HANDLE_VALUE);
+    CHECK(RunHeadlessBackup(f.env, s, mx.c_str(), lg) == kExitFailed);
+    CloseHandle(h);
+}
+static void T4() {   // 端到端：建立／查詢／移除（預設不執行；設定 CB_TEST_SCHTASKS=1 才用拋棄式工作名稱 config-md_backup_test_<pid>）
+    g_cur = L"T4";
+    wchar_t b[8]; if (GetEnvironmentVariableW(L"CB_TEST_SCHTASKS", b, 8) == 0) { wprintf(L"  T4 SKIP (CB_TEST_SCHTASKS not set)\n"); return; }
+    wstring name = L"config-md_backup_test_" + std::to_wstring(GetCurrentProcessId());
+    auto lg = [](const wstring& m) { printf("  %s\n", WToUtf8(m).c_str()); };
+    TaskSpec t; t.name = name; t.sched.mode = 1; t.sched.weekday = 3; t.sched.hh = 4; t.sched.mm = 30; t.startDate = TodayDate();
+    wchar_t sys[MAX_PATH]; GetSystemDirectoryW(sys, MAX_PATH);
+    t.exePath = wstring(sys) + L"\\cmd.exe"; t.workDir = sys; t.userId = CurrentUserId();
+    CHECK(!t.userId.empty());
+    CHECK(CreateTask(t, name, lg));
+    CHECK(TaskExists(name) == 1);
+    { ProcResult q = RunProcess(SchtasksPath(), L"/Query /TN " + name + L" /FO LIST /V"); printf("  --- schtasks /Query /TN %s /FO LIST /V (exit %lu)\n%s\n", WToUtf8(name).c_str(), q.exitCode, WToUtf8(q.out).c_str());
+      CHECK(q.out.find(L"\\" + name) != wstring::npos);
+      ProcResult x = RunProcess(SchtasksPath(), L"/Query /TN " + name + L" /XML"); CHECK(x.out.find(L"<URI>\\" + name + L"</URI>") != wstring::npos && x.out.find(L"<Description>AI") != wstring::npos); }
+    TaskStatus st = QueryTask(name);
+    CHECK(st.queried && st.exists && st.haveTrigger && st.trigger.mode == 1 && st.trigger.weekday == 3 && st.trigger.hh == 4 && st.trigger.mm == 30);
+    printf("  next=[%s] lastRun=[%s] lastResult=[%s] raw=[%s]\n", WToUtf8(st.nextRun).c_str(), WToUtf8(st.lastRunTime).c_str(), WToUtf8(st.lastResult).c_str(), WToUtf8(st.raw).c_str());
+    CHECK(!st.nextRun.empty() && !st.lastResult.empty());
+    t.sched.mode = 0; CHECK(CreateTask(t, name, lg));   // /F 覆寫更新
+    TaskStatus st2 = QueryTask(name); CHECK(st2.exists && st2.trigger.mode == 0);
+    CHECK(DeleteTask(name, lg));
+    TaskStatus st3 = QueryTask(name); CHECK(st3.queried && !st3.exists);
 }
 
 int wmain() {
@@ -918,7 +1008,7 @@ int wmain() {
     MkDirs(g_root);
     g_src = MakeFake(g_root + L"\\src", true);
     { SevenZipInfo z = DetectSevenZip(RealEnv()); if (z.found) g_7z = z.path; }
-    void (*tests[])() = {U1, U2, U3, U4, U5, U6, U7, U8, U9, I1, I2, I3, I4, I5, I6, I7, I8, I9, I10, I11, I12, I13, I14, I15, I16, S1, S2, S3, S4, S5, S6, S7};
+    void (*tests[])() = {U1, U2, U3, U4, U5, U7, U8, U9, I1, I2, I3, I4, I5, I6, I7, I8, I9, I10, I11, I12, I13, I14, I15, I16, S1, S2, S3, S4, S5, S6, S7, T1, T2, T3, H1, T4};
     for (auto t : tests) t();
     RmTree(g_root);
     if (g_fail == 0) wprintf(L"ALL PASS (%d/%d)\n", g_pass, g_pass + g_fail);

@@ -1,5 +1,21 @@
 # 變更記錄
 
+## 變更：備份頁「儲存設定」、取消自動儲存；排程改用 Windows 工作排程器
+- 備份頁新增「儲存設定」按鈕（深青綠）。移除所有自動儲存（勾選、離開欄位、新增／移除專案、開始備份、結束、登出）；設定只在按鈕（或結束詢問選「是」）時寫入 `config-md_backup.xml`。新增未儲存偵測：按鈕旁顯示「● 設定尚未儲存」；關閉／結束時有未儲存變更詢問一次（是＝儲存、否＝不儲存、取消）。一鍵備份使用畫面值但不寫檔；狀態列顯示「設定已儲存」或失敗原因。
+- 移除內建排程：20 秒計時器、`SchedTick`、喚醒補跑、`sched_last`／補跑、「立即執行一次」、引擎排程數學（`LocalNow`／`LatestSlot`／`NextSlot`／`SchedDue`／`FmtLocal`）與測試 U6、設定的 `schedEn`／`lastRun`（XML 舊屬性 `enabled`／`last` 讀入時忽略）。
+- 新增 `--backup` 無視窗模式（`src\headless.*`）：載入已儲存設定、備份、`PruneOld`、寫記錄；結束碼 0／1／2／3；具名 Mutex `Local\config-md_backup_x64_job` 與 GUI 備份互斥。
+- 新增 `src\task.*`：以 `schtasks.exe`（CreateProcessW、CREATE_NO_WINDOW、30 秒逾時）建立／更新／移除／查詢工作 `config-md_backup`（程式產生 Task Scheduler 1.2 XML，目前使用者、最低權限、StartWhenAvailable、電池不限制、PT2H、IgnoreNew）。排程頁改為每日／每週＋星期＋時分、「建立／更新排程工作」（橘）、「移除排程工作」（紅）、「重新整理狀態」（青）與狀態區；保留「隨 Windows 開機自動啟動」（立即套用）。
+- 行為變更：因排程不再內建，**關閉視窗（X）改為結束程式**（取代 AGENTS.md 規則 9、10，依使用者明確選擇 Windows 工作排程器；規則 11 不變）；最小化仍縮到系統匣，系統匣選單不變。
+- 環境檢查新增「工作排程器（schtasks.exe）」與資訊項目「排程工作」。測試新增 T1–T4、H1；`--smoke` 加入無視窗備份與工作 XML。
+
+
+## 變更：每個分頁加入 Bob.tw 浮水印
+- 新增資源 `res\bobtw-watermark.png`（412x512，透明背景）嵌入為 RCDATA 4；以約 10% 不透明度（`kWatermarkAlpha`）置中顯示於備份／還原／排程／日誌／關於所有分頁。
+- 整頁底圖（`COLOR_BTNFACE` + 浮水印）預先以 GDI+ 繪製並快取為 HBITMAP，於 `WM_ERASEBKGND` BitBlt；結束時釋放。`LoadPngRes` 改為 `LoadPngRaw` + `BuildPageBg`。
+- 「關於」頁左側標誌與右下角 Bob.tw 標誌改為烘焙進該頁底圖（不再使用 SS_BITMAP 靜態控制項），因此不會有灰底方塊；右下角標誌保留，疊在浮水印上。
+- 靜態文字改為透明（`WM_CTLCOLORSTATIC` 回傳對齊的圖樣筆刷）；SysLink 加 `LWS_TRANSPARENT`；改字時先重畫底圖避免殘影（`SetCtlText`）。唯讀日誌 EDIT、ListView、輸入框等維持不透明。
+- `tools\make-bobtw-logo.py` 新增選用參數 `[輸出.png [最大邊長]]`（預設行為不變）；浮水印以 `python -I tools\make-bobtw-logo.py D:\AI-Prj\Bob.tw-logo.webp res\bobtw-watermark.png 512` 產生。
+
 ## 變更：關於頁加入 Bob.tw 標誌
 - 新增資源 `res\bobtw-logo.png`（RGBA 透明背景，206x256）嵌入為 RCDATA 3，顯示於「關於」頁右下角（153x190，靠右下對齊，位置 x=727、y=396，不遮住狀態列）。載入時以 GDI+ 縮放並合成到 `COLOR_BTNFACE` 底色，與視窗底色一致；HBITMAP 於程式結束時釋放。
 - 原 `LoadLogo` 泛化為 `LoadPngRes(resId, w, h)`，RCDATA 2 的 128x128 標誌沿用。

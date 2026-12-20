@@ -28,6 +28,8 @@ using std::min; using std::max;   // gdiplus.h 需要（NOMINMAX）
 #pragma warning(pop)
 #include "engine.h"
 #include "settings.h"
+#include "task.h"
+#include "headless.h"
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
@@ -49,7 +51,7 @@ static const UINT WM_APP_TRAY = WM_APP + 1, WM_APP_DONE = WM_APP + 2, WM_APP_LOG
 
 // ================= 全域狀態 =================
 static wstring g_dataDir, g_iniPath, g_xmlPath, g_logPath, g_exePath;
-static bool g_smoke = false, g_trayStart = false, g_dataFallback = false;
+static bool g_smoke = false, g_trayStart = false, g_dataFallback = false, g_backupMode = false;
 static HWND g_wnd = nullptr;
 static DWORD g_uiTid = 0;
 static std::atomic<bool> g_cancel{ false };
@@ -115,21 +117,38 @@ static void TerminateHandler() { Log(L"std::terminate 被呼叫"); ExitProcess(3
 
 // ================= 設定（XML：config-md_backup.xml，見 settings.h） =================
 typedef cb::Settings Cfg;
-static Cfg g_cfg;
+static Cfg g_cfg;     // 目前工作中的設定（介面的值）
+static Cfg g_saved;   // 已寫入 XML 的設定；與介面不同＝尚未儲存
 
 static wstring DefaultDest() {
     wchar_t b[MAX_PATH] = L""; DWORD n = GetEnvironmentVariableW(L"USERPROFILE", b, MAX_PATH);
     return (n > 0 && n < MAX_PATH ? wstring(b) : wstring(L"C:")) + L"\\config-md_backup";
 }
 
-static void LoadCfg() {
+static cb::LoadResult LoadCfg() {
     g_cfg = Cfg(); g_cfg.dest = DefaultDest();
-    cb::LoadSettings(g_xmlPath, g_iniPath, g_cfg, [](const wstring& m) { Log(m); });
+    cb::LoadResult r = cb::LoadSettings(g_xmlPath, g_iniPath, g_cfg, [](const wstring& m) { Log(m); });
+    g_saved = g_cfg;
+    return r;
 }
-static void SaveCfg() {
-    if (g_smoke) return;
+// 設定只在使用者按下「儲存設定」（或結束時選擇儲存）才寫入 XML；不做任何自動儲存
+static bool SaveCfgNow() {
     DWORD e = 0;
-    if (!cb::SaveSettings(g_xmlPath, g_cfg, e)) Log(L"設定檔儲存失敗：" + cb::ErrText(e));
+    if (!cb::SaveSettings(g_xmlPath, g_cfg, e)) { Log(L"[失敗] 設定檔儲存失敗：" + cb::ErrText(e)); return false; }
+    g_saved = g_cfg;
+    Log(L"[設定] 已儲存到 " + g_xmlPath);
+    return true;
+}
+// 只更新 XML 內 <schedule>（排程頁預填值）：讀出已儲存的設定、改排程欄位、寫回；不碰備份頁尚未儲存的欄位
+static bool SaveSchedToXml(const cb::Sched& sc) {
+    Cfg d; d.dest = DefaultDest();
+    cb::LoadResult r = cb::LoadSettings(g_xmlPath, g_iniPath, d, [](const wstring& m) { Log(m); });
+    if (r != cb::LoadResult::Ok && r != cb::LoadResult::Migrated) return false;   // 尚無設定檔或格式錯誤：不建立／不覆寫
+    d.sched = sc;
+    DWORD e = 0;
+    if (!cb::SaveSettings(g_xmlPath, d, e)) { Log(L"[失敗] 排程欄位寫入設定檔失敗：" + cb::ErrText(e)); return false; }
+    g_cfg.sched = sc; g_saved.sched = sc;
+    return true;
 }
 
 // ================= 啟動環境檢查（AGENTS.md 規則 5） =================
@@ -190,6 +209,19 @@ static vector<EnvItem> CheckEnv() {
             v.push_back({ L"7-Zip（7z.exe）", kEnvBad, L"找不到 7z.exe（已檢查：" + lst + L"）。未安裝時無法建立／還原 7z 備份，資料夾格式不受影響", L"winget install --id 7zip.7zip -e" });
         }
     }
+    // 工作排程器（schtasks.exe）：排程功能需要
+    {
+        wstring sch = cb::SchtasksPath();
+        bool have = !sch.empty() && GetFileAttributesW(sch.c_str()) != INVALID_FILE_ATTRIBUTES;
+        if (!have) v.push_back({ L"工作排程器（schtasks.exe）", kEnvBad, L"找不到 %SystemRoot%\\System32\\schtasks.exe，無法建立排程工作（手動備份不受影響）", L"sfc /scannow" });
+        else {
+            v.push_back({ L"工作排程器（schtasks.exe）", kEnvOk, sch, L"" });
+            int ex = cb::TaskExists(cb::kTaskName);
+            if (ex > 0) v.push_back({ L"排程工作", kEnvInfo, wstring(L"已建立：") + cb::kTaskName + L"（可用 taskschd.msc 檢視）", L"" });
+            else if (ex == 0) v.push_back({ L"排程工作", kEnvInfo, wstring(L"尚未建立：") + cb::kTaskName + L"（可在「排程」頁建立）", L"" });
+            else v.push_back({ L"排程工作", kEnvInfo, L"無法查詢排程工作狀態", L"" });
+        }
+    }
     // 相關程式安裝偵測（未安裝只是資訊，不算問題）
     auto inst = cb::DetectInstalled(env);
     for (const auto& in : inst) {
@@ -213,16 +245,21 @@ static const COLORREF kEnvClr[4] = { RGB(16,137,62), RGB(0,102,170), RGB(200,110
 struct JobArg {
     int kind = 0;                 // 0 備份 1 還原
     cb::Env env; cb::Options opt;
-    wstring dest; bool sevenZip = true; int keep = 0; bool scheduled = false;
+    wstring dest; bool sevenZip = true; int keep = 0;
     cb::RestorePlan plan;
 };
-struct JobRes { int kind = 0; bool scheduled = false; cb::Report rep; int pruned = 0; };
+struct JobRes { int kind = 0; cb::Report rep; int pruned = 0; };
 static std::mutex g_resMx; static JobRes g_res;
 
 static unsigned __stdcall WorkerProc(void* p) {
     std::unique_ptr<JobArg> a(static_cast<JobArg*>(p));
-    JobRes r; r.kind = a->kind; r.scheduled = a->scheduled;
-    try {
+    JobRes r; r.kind = a->kind;
+    std::unique_ptr<cb::JobLock> lock;   // 備份工作與 --backup 互斥（同一執行緒取得與釋放）
+    if (a->kind == 0) lock.reset(new cb::JobLock(cb::kJobMutexName));
+    if (lock && !lock->acquired()) {
+        r.rep.fatal = true; r.rep.message = L"另一個備份工作（排程或其他視窗）正在執行，請稍後再試";
+        Log(L"[失敗] " + r.rep.message);
+    } else try {
         a->opt.cancel = &g_cancel;
         a->opt.onLog = [](const wstring& s) { Log(s); };
         a->opt.onProgress = [](int d, int t) { g_progDone = d; g_progTotal = t; };
@@ -236,6 +273,7 @@ static unsigned __stdcall WorkerProc(void* p) {
             r.rep = cb::ExecuteRestore(a->plan, a->opt);
         }
     } catch (...) { r.rep.fatal = true; r.rep.message = L"背景工作發生例外"; }
+    lock.reset();
     { std::lock_guard<std::mutex> lk(g_resMx); g_res = r; }
     g_busy = false;
     if (g_wnd) PostMessageW(g_wnd, WM_APP_DONE, 0, 0);
@@ -257,12 +295,12 @@ static bool StartJob(std::unique_ptr<JobArg> a) {
 enum {
     ID_TAB = 100,
     ID_B_LIST = 110, ID_B_G0, ID_B_G1, ID_B_G2, ID_B_G3, ID_B_G4, ID_B_PROJ, ID_B_PADD, ID_B_PDEL, ID_B_DEST, ID_B_BROWSE, ID_B_FOLDER, ID_B_7Z, ID_B_KEEP, ID_B_EXCL,
-    ID_B_RUN, ID_B_CANCEL, ID_B_REDETECT, ID_B_OPEN, ID_B_PROG, ID_B_CUR,
+    ID_B_RUN, ID_B_CANCEL, ID_B_REDETECT, ID_B_OPEN, ID_B_PROG, ID_B_CUR, ID_B_SAVE, ID_B_DIRTY,
     ID_R_LIST = 140, ID_R_REFRESH, ID_R_PICKARC, ID_R_PICKDIR, ID_R_SEL, ID_R_ORIG, ID_R_ALT, ID_R_ALTDIR, ID_R_ALTBROWSE, ID_R_RUN, ID_R_CANCEL, ID_R_PROG, ID_R_HINT,
-    ID_S_EN = 170, ID_S_MODE, ID_S_DAY, ID_S_HH, ID_S_MM, ID_S_NEXT, ID_S_LAST, ID_S_AUTO, ID_S_SAVE, ID_S_RUN, ID_S_HELP,
+    ID_S_DAILY = 170, ID_S_WEEKLY, ID_S_DAY, ID_S_HH, ID_S_MM, ID_S_STATE, ID_S_TRIG, ID_S_NEXT, ID_S_LAST, ID_S_AUTO, ID_S_CREATE, ID_S_DELETE, ID_S_REFRESH, ID_S_OPENMMC, ID_S_HELP,
     ID_L_EDIT = 190, ID_L_CLEAR, ID_L_OPENLOG, ID_L_OPENDEST, ID_L_ENVLIST, ID_L_ENV, ID_L_COPY,
     ID_A_LINK1 = 210, ID_A_LINK2,
-    ID_TM_UI = 900, ID_TM_SCHED, ID_TM_RESUME,
+    ID_TM_UI = 900,
     ID_TRAY_SHOW = 950, ID_TRAY_RUN, ID_TRAY_EXIT
 };
 static HWND g_tab, g_status, g_logEdit, g_envList;
@@ -272,24 +310,36 @@ static vector<std::pair<HWND, int>> g_ctl;
 static vector<HWND> g_aboutText;
 static std::map<int, COLORREF> g_btnClr;
 static const COLORREF g_tabClr[5] = { RGB(0,120,215), RGB(16,137,62), RGB(202,80,16), RGB(136,23,152), RGB(96,96,96) };
-static const COLORREF kBlue = RGB(0,120,215), kGreen = RGB(16,137,62), kOrange = RGB(202,80,16), kPurple = RGB(136,23,152), kRed = RGB(196,43,28), kTeal = RGB(0,130,153), kGray = RGB(96,96,96);
+static const COLORREF kSave = RGB(0,110,90), kBlue = RGB(0,120,215), kGreen = RGB(16,137,62), kOrange = RGB(202,80,16), kPurple = RGB(136,23,152), kRed = RGB(196,43,28), kTeal = RGB(0,130,153), kGray = RGB(96,96,96);
 // 「備份」頁偵測清單的群組配色（文字色 + 淺色底），依 cb::Group 索引
 static const COLORREF kGroupText[cb::kGroupCount] = { RGB(170,65,10), RGB(0,85,165), RGB(0,105,65), RGB(105,35,145), RGB(60,60,60) };
 static const COLORREF kGroupBack[cb::kGroupCount] = { RGB(253,238,226), RGB(228,240,252), RGB(226,246,235), RGB(243,233,250), RGB(240,240,240) };
 static vector<int> g_rowGroup;   // 偵測清單每一列所屬群組
 static NOTIFYICONDATAW g_nid; static wstring g_trayTip;
 static UINT g_msgTaskbar = 0;
-static bool g_exiting = false, g_trayBalloonShown = false;
+static bool g_exiting = false, g_taskQueried = false;
 static wstring g_restorePath;
 static vector<cb::Installed> g_inst;
 static vector<cb::BackupInfo> g_baks;
 
 static HWND H(int id) { return GetDlgItem(g_wnd, id); }
 static wstring Txt(int id) { int n = GetWindowTextLengthW(H(id)); wstring s(static_cast<size_t>(n) + 1, 0); GetWindowTextW(H(id), &s[0], n + 1); s.resize(static_cast<size_t>(n)); return s; }
-static void SetTxt(int id, const wstring& s) { SetWindowTextW(H(id), s.c_str()); }
+// 透明控制項改字時，先隱藏並讓父視窗重畫該區底圖，避免殘影
+static void SetCtlText(HWND c, const wstring& s) {
+    if (!c) return;
+    wchar_t cls[16] = {}; GetClassNameW(c, cls, 16);
+    bool transparent = !_wcsicmp(cls, L"Static") || (!_wcsicmp(cls, L"Button") && !(GetWindowLongW(c, GWL_STYLE) & BS_OWNERDRAW));
+    if (!transparent || !IsWindowVisible(c)) { SetWindowTextW(c, s.c_str()); return; }
+    int n = GetWindowTextLengthW(c); wstring cur(static_cast<size_t>(n) + 1, 0); GetWindowTextW(c, &cur[0], n + 1); cur.resize(static_cast<size_t>(n));
+    if (cur == s) return;
+    RECT r; GetWindowRect(c, &r); MapWindowPoints(nullptr, g_wnd, reinterpret_cast<POINT*>(&r), 2);
+    ShowWindow(c, SW_HIDE); RedrawWindow(g_wnd, &r, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
+    SetWindowTextW(c, s.c_str()); ShowWindow(c, SW_SHOW);
+}
+static void SetTxt(int id, const wstring& s) { SetCtlText(H(id), s); }
 static bool Checked(int id) { return SendMessageW(H(id), BM_GETCHECK, 0, 0) == BST_CHECKED; }
 static void SetChecked(int id, bool b) { SendMessageW(H(id), BM_SETCHECK, b ? BST_CHECKED : BST_UNCHECKED, 0); }
-static void SetStatusText(const wstring& s) { if (g_status) SetWindowTextW(g_status, s.c_str()); }
+static void SetStatusText(const wstring& s) { if (g_status) SetCtlText(g_status, s); }
 static int ComboSel(int id) { return static_cast<int>(SendMessageW(H(id), CB_GETCURSEL, 0, 0)); }
 static void ComboAdd(int id, const wstring& s) { SendMessageW(H(id), CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s.c_str())); }
 
@@ -327,26 +377,55 @@ static wstring HumanSize(uint64_t n) {
     return b;
 }
 
-// ---- PNG 資源（GDI+），縮放為 w x h，並以 COLOR_BTNFACE 為底色合成 ----
-static HBITMAP LoadPngRes(int resId, int w, int h) {
+// ---- PNG 資源（GDI+） ----
+static HBITMAP g_bmpBgWm = nullptr, g_bmpBgAbout = nullptr;
+static HBRUSH g_brBgWm = nullptr, g_brBgAbout = nullptr;      // 以底圖建立的圖樣筆刷：靜態文字用來「透明」繪製   // 整頁底圖快取：浮水印／浮水印＋關於頁標誌
+static const BYTE kWatermarkAlpha = 26;                       // 浮水印不透明度 26/255 ≈ 10%
+
+static bool GdiplusEnsure() {
     static ULONG_PTR tok = 0; Gdiplus::GdiplusStartupInput in;
-    if (!tok && Gdiplus::GdiplusStartup(&tok, &in, nullptr) != Gdiplus::Ok) return nullptr;
-    HBITMAP hb = nullptr;
+    return tok || Gdiplus::GdiplusStartup(&tok, &in, nullptr) == Gdiplus::Ok;
+}
+static Gdiplus::Bitmap* LoadPngRaw(int resId) {
+    if (!GdiplusEnsure()) return nullptr;
+    Gdiplus::Bitmap* src = nullptr;
     if (HRSRC r = FindResourceW(nullptr, MAKEINTRESOURCEW(resId), RT_RCDATA))
         if (HGLOBAL g = LoadResource(nullptr, r))
             if (IStream* st = SHCreateMemStream(static_cast<const BYTE*>(LockResource(g)), SizeofResource(nullptr, r))) {
-                Gdiplus::Bitmap* src = Gdiplus::Bitmap::FromStream(st);
-                if (src && src->GetLastStatus() == Gdiplus::Ok) {
-                    Gdiplus::Bitmap dst(w, h, PixelFormat32bppARGB);
-                    { Gdiplus::Graphics gr(&dst); gr.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic); gr.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf); gr.DrawImage(src, 0, 0, w, h); }
-                    COLORREF c = GetSysColor(COLOR_BTNFACE);
-                    dst.GetHBITMAP(Gdiplus::Color(255, GetRValue(c), GetGValue(c), GetBValue(c)), &hb);
-                }
-                delete src; st->Release();
+                src = Gdiplus::Bitmap::FromStream(st);
+                if (src && src->GetLastStatus() == Gdiplus::Ok) {   // 解碼為獨立記憶體點陣圖，之後才可釋放串流
+                    Gdiplus::Bitmap* cp = src->Clone(0, 0, static_cast<INT>(src->GetWidth()), static_cast<INT>(src->GetHeight()), PixelFormat32bppARGB);
+                    delete src; src = (cp && cp->GetLastStatus() == Gdiplus::Ok) ? cp : (delete cp, nullptr);
+                } else { delete src; src = nullptr; }
+                st->Release();
             }
+    return src;
+}
+// 預先繪製 900x620 整頁底圖：COLOR_BTNFACE + 置中低透明度浮水印（about 時再疊上左側標誌與右下角 Bob.tw 標誌）
+static HBITMAP BuildPageBg(bool about) {
+    const int W = 900, H = 620;
+    if (!GdiplusEnsure()) return nullptr;
+    Gdiplus::Bitmap dst(W, H, PixelFormat32bppARGB);
+    { Gdiplus::Graphics gr(&dst);
+      COLORREF c = GetSysColor(COLOR_BTNFACE);
+      gr.Clear(Gdiplus::Color(255, GetRValue(c), GetGValue(c), GetBValue(c)));
+      gr.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic); gr.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+      if (Gdiplus::Bitmap* wm = LoadPngRaw(4)) {
+          Gdiplus::ColorMatrix cm = { 1,0,0,0,0, 0,1,0,0,0, 0,0,1,0,0, 0,0,0,kWatermarkAlpha / 255.0f,0, 0,0,0,0,1 };
+          Gdiplus::ImageAttributes ia; ia.SetColorMatrix(&cm);
+          const int h = 420, w = static_cast<int>(h * static_cast<double>(wm->GetWidth()) / wm->GetHeight() + 0.5);   // 分頁內容區 y 36..590 置中
+          gr.DrawImage(wm, Gdiplus::Rect((W - w) / 2, 36 + (554 - h) / 2, w, h), 0, 0, static_cast<INT>(wm->GetWidth()), static_cast<INT>(wm->GetHeight()), Gdiplus::UnitPixel, &ia);
+          delete wm;
+      }
+      if (about) {
+          if (Gdiplus::Bitmap* a = LoadPngRaw(2)) { gr.DrawImage(a, 40, 90, 128, 128); delete a; }
+          if (Gdiplus::Bitmap* b = LoadPngRaw(3)) { gr.DrawImage(b, 727, 396, 153, 190); delete b; }   // 右下角 Bob.tw 標誌
+      }
+    }
+    HBITMAP hb = nullptr;
+    dst.GetHBITMAP(Gdiplus::Color(255, 0, 0, 0), &hb);
     return hb;
 }
-static HBITMAP g_bmpLogo = nullptr, g_bmpBob = nullptr;
 
 // ---- 路徑與選取對話框 ----
 static bool PickFolder(HWND owner, wstring& out) {
@@ -385,10 +464,8 @@ static void AutoSet(bool on) {
 
 // ---- 系統匣 ----
 static wstring TrayTipText() {
-    wstring t = L"config-md_backup｜";
-    if (g_cfg.schedEn) t += L"下次備份 " + cb::FmtLocal(cb::NextSlot(g_cfg.sched, cb::LocalNow()));
-    else t += L"排程未啟用";
-    if (g_busy) t += L"（執行中）";
+    wstring t = L"config-md_backup";
+    if (g_busy) t += L"｜備份／還原執行中";
     return t;
 }
 static void TrayUpdate() {
@@ -420,17 +497,41 @@ static void ReadUiToCfg() {
     g_cfg.dest = Txt(ID_B_DEST); g_cfg.sevenZip = Checked(ID_B_7Z); g_cfg.exclude = Txt(ID_B_EXCL);
     g_cfg.keep = std::clamp(_wtoi(Txt(ID_B_KEEP).c_str()), 0, 9999);
 }
+static void SetSchedUi(const cb::Sched& sc) {
+    SetChecked(ID_S_DAILY, sc.mode != 1); SetChecked(ID_S_WEEKLY, sc.mode == 1);
+    SendMessageW(H(ID_S_DAY), CB_SETCURSEL, static_cast<WPARAM>(sc.weekday), 0);
+    SendMessageW(H(ID_S_HH), CB_SETCURSEL, static_cast<WPARAM>(sc.hh), 0); SendMessageW(H(ID_S_MM), CB_SETCURSEL, static_cast<WPARAM>(sc.mm), 0);
+    EnableWindow(H(ID_S_DAY), sc.mode == 1);
+}
+static cb::Sched UiSched() {
+    cb::Sched sc; sc.mode = Checked(ID_S_WEEKLY) ? 1 : 0;
+    sc.weekday = max(0, ComboSel(ID_S_DAY)); sc.hh = max(0, ComboSel(ID_S_HH)); sc.mm = max(0, ComboSel(ID_S_MM));
+    return sc;
+}
 static void LoadCfgToUi() {
     for (int i = 0; i < cb::kGroupCount; i++) SetChecked(ID_B_G0 + i, g_cfg.groups[i]);
     SetTxt(ID_B_DEST, g_cfg.dest); SetChecked(ID_B_7Z, g_cfg.sevenZip); SetChecked(ID_B_FOLDER, !g_cfg.sevenZip);
     SetTxt(ID_B_EXCL, g_cfg.exclude); SetTxt(ID_B_KEEP, std::to_wstring(g_cfg.keep));
     HWND lb = H(ID_B_PROJ); SendMessageW(lb, LB_RESETCONTENT, 0, 0);
     for (auto& p : g_cfg.projects) SendMessageW(lb, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(p.c_str()));
-    SetChecked(ID_S_EN, g_cfg.schedEn);
-    SendMessageW(H(ID_S_MODE), CB_SETCURSEL, g_cfg.sched.mode, 0); SendMessageW(H(ID_S_DAY), CB_SETCURSEL, g_cfg.sched.weekday, 0);
-    SendMessageW(H(ID_S_HH), CB_SETCURSEL, g_cfg.sched.hh, 0); SendMessageW(H(ID_S_MM), CB_SETCURSEL, g_cfg.sched.mm, 0);
-    EnableWindow(H(ID_S_DAY), g_cfg.sched.mode == 1);
+    SetSchedUi(g_cfg.sched);
     SetChecked(ID_S_AUTO, AutoGet());
+}
+// ---- 尚未儲存偵測：介面（備份頁）與已儲存的設定比較 ----
+static bool g_uiReady = false;
+static bool CfgDiffers(const Cfg& a, const Cfg& b) {
+    if (a.dest != b.dest || a.sevenZip != b.sevenZip || a.exclude != b.exclude || a.keep != b.keep || a.projects != b.projects) return true;
+    for (int i = 0; i < cb::kGroupCount; i++) if (a.groups[i] != b.groups[i]) return true;
+    return false;
+}
+static bool IsDirty() { if (!g_uiReady) return false; ReadUiToCfg(); return CfgDiffers(g_cfg, g_saved); }
+static void UpdateDirty() { SetTxt(ID_B_DIRTY, IsDirty() ? L"● 設定尚未儲存" : L""); }
+static bool DoSave() {
+    ReadUiToCfg();
+    bool ok = SaveCfgNow();
+    SetStatusText(ok ? L"設定已儲存" : L"設定儲存失敗，詳見日誌頁");
+    UpdateDirty();
+    return ok;
 }
 static cb::Options MakeOptions() {
     cb::Options o;
@@ -477,22 +578,41 @@ static void RefreshBackups() {
         LvSet(l, row, 2, g_baks[i].time); LvSet(l, row, 3, HumanSize(g_baks[i].size));
     }
 }
-static void RefreshSched() {
-    uint64_t now = cb::LocalNow();
-    cb::Sched s = g_cfg.sched;
-    SetTxt(ID_S_NEXT, L"下次執行：" + (g_cfg.schedEn ? cb::FmtLocal(cb::NextSlot(s, now)) : wstring(L"（排程未啟用）")));
-    SetTxt(ID_S_LAST, L"上次排程執行：" + cb::FmtLocal(g_cfg.lastRun));
+// 查詢 Windows 工作排程器中的工作狀態並顯示（呼叫 schtasks.exe，約 1 秒）
+static void RefreshTask() {
+    HCURSOR oc = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+    cb::TaskStatus st = cb::QueryTask();
+    SetCursor(oc);
+    if (!st.queried) {
+        SetTxt(ID_S_STATE, L"工作狀態：無法查詢（" + st.error + L"）");
+        SetTxt(ID_S_TRIG, L"排程內容："); SetTxt(ID_S_NEXT, L"下次執行時間："); SetTxt(ID_S_LAST, L"上次結果：");
+        return;
+    }
+    if (!st.exists) {
+        SetTxt(ID_S_STATE, wstring(L"工作狀態：不存在（工作名稱 ") + cb::kTaskName + L"）");
+        SetTxt(ID_S_TRIG, L"排程內容：（無）"); SetTxt(ID_S_NEXT, L"下次執行時間：（無）"); SetTxt(ID_S_LAST, L"上次結果：（無）");
+        return;
+    }
+    SetTxt(ID_S_STATE, wstring(L"工作狀態：存在（工作名稱 ") + cb::kTaskName + L"）");
+    if (st.haveTrigger) { SetTxt(ID_S_TRIG, L"排程內容：" + cb::DescribeTrigger(st.trigger)); SetSchedUi(st.trigger); }
+    else SetTxt(ID_S_TRIG, L"排程內容：（無法解析）");
+    if (!st.nextRun.empty() || !st.lastResult.empty()) {
+        SetTxt(ID_S_NEXT, L"下次執行時間：" + (st.nextRun.empty() ? wstring(L"（無）") : st.nextRun));
+        SetTxt(ID_S_LAST, L"上次結果：" + (st.lastResult.empty() ? wstring(L"（無）") : cb::DescribeLastResult(st.lastResult)) + (st.lastRunTime.empty() ? wstring() : L"　上次執行時間：" + st.lastRunTime));
+    } else {
+        SetTxt(ID_S_NEXT, L"下次執行時間：（無法解析，原始輸出如下）");
+        SetTxt(ID_S_LAST, st.raw.empty() ? wstring(L"上次結果：（無）") : st.raw);
+    }
 }
 
 // ---- 備份 / 還原 ----
-static void StartBackup(bool scheduled) {
+static void StartBackup() {
     if (g_busy) { SetStatusText(L"目前有工作進行中"); return; }
     ReadUiToCfg();
     if (!IsAbs(g_cfg.dest)) { SetStatusText(L"備份目的地必須是完整路徑"); Log(L"[失敗] 備份目的地必須是完整路徑"); return; }
-    SaveCfg();
     auto a = std::make_unique<JobArg>();
-    a->kind = 0; a->env = cb::RealEnv(); a->opt = MakeOptions(); a->dest = g_cfg.dest; a->sevenZip = g_cfg.sevenZip; a->keep = g_cfg.keep; a->scheduled = scheduled;
-    Log(scheduled ? L"[排程] 開始自動備份" : L"[備份] 開始備份");
+    a->kind = 0; a->env = cb::RealEnv(); a->opt = MakeOptions(); a->dest = g_cfg.dest; a->sevenZip = g_cfg.sevenZip; a->keep = g_cfg.keep;
+    Log(L"[備份] 開始備份（使用目前畫面上的設定，不寫入設定檔）");
     if (!StartJob(std::move(a))) { SetStatusText(L"無法啟動背景工作"); return; }
     SetStatusText(L"備份中…");
 }
@@ -554,10 +674,6 @@ static void OnJobDone() {
             swprintf_s(b, L"備份完成：成功 %d、略過 %d、失敗 %d（%s）", r.rep.ok, r.rep.skipped, r.rep.failed, HumanSize(r.rep.bytes).c_str());
             SetStatusText(b);
         }
-        if (r.scheduled) {
-            swprintf_s(b, L"成功 %d、略過 %d、失敗 %d", r.rep.ok, r.rep.skipped, r.rep.failed);
-            Balloon(r.rep.fatal ? L"排程備份失敗" : L"排程備份完成", r.rep.fatal ? r.rep.message : wstring(b));
-        }
         RefreshBackups();
     } else {
         if (r.rep.cancelled) SetStatusText(L"還原已取消");
@@ -568,17 +684,6 @@ static void OnJobDone() {
                     L"還原", MB_OK | (r.rep.fatal || r.rep.failed ? MB_ICONWARNING : MB_ICONINFORMATION));
     }
     TrayUpdate();
-}
-
-// ---- 排程（每 20 秒檢查） ----
-static void SchedTick() {
-    TrayUpdate();
-    if (!g_cfg.schedEn || g_busy) return;
-    uint64_t now = cb::LocalNow();
-    if (cb::SchedDue(g_cfg.sched, now, g_cfg.lastRun)) {
-        g_cfg.lastRun = now; SaveCfg(); RefreshSched();
-        StartBackup(true);
-    }
 }
 
 // 重新檢查環境並把完整結果填入「日誌」頁的表格（不跳視窗）
@@ -630,9 +735,11 @@ static void BuildUi() {
     Lbl(0, L"排除目錄", 20, 424); Edt(0, 120, 424, 760, ID_B_EXCL);
     Btn(0, L"一鍵備份", 20, 466, 140, ID_B_RUN, kBlue); Btn(0, L"取消", 168, 466, 90, ID_B_CANCEL, kRed);
     Btn(0, L"重新偵測", 266, 466, 110, ID_B_REDETECT, kTeal); Btn(0, L"開啟備份資料夾", 384, 466, 160, ID_B_OPEN, kGray);
+    Btn(0, L"儲存設定", 552, 466, 130, ID_B_SAVE, kSave);
+    Mk(0, L"STATIC", L"", SS_LEFT, 692, 470, 190, 24, ID_B_DIRTY);
     Mk(0, PROGRESS_CLASSW, L"", PBS_SMOOTH, 20, 512, 860, 16, ID_B_PROG);
     Mk(0, L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 20, 534, 860, 22, ID_B_CUR);
-    Mk(0, L"STATIC", L"提醒：備份內含 .env 的 API 金鑰與帳號資訊，請勿放在 OneDrive／雲端同步資料夾。", SS_LEFT, 20, 558, 860, 24, 0);
+    Mk(0, L"STATIC", L"提醒：備份內含 .env 的 API 金鑰與帳號資訊，請勿放在 OneDrive／雲端同步資料夾。設定只在按「儲存設定」時寫入設定檔。", SS_LEFT, 20, 558, 860, 24, 0);
 
     // 1 還原
     Lst(1, 20, 46, 860, 240, ID_R_LIST, { { L"名稱", 330 }, { L"類型", 110 }, { L"時間", 200 }, { L"大小", 120 } });
@@ -644,47 +751,45 @@ static void BuildUi() {
     Mk(1, PROGRESS_CLASSW, L"", PBS_SMOOTH, 20, 474, 860, 16, ID_R_PROG);
     Mk(1, L"STATIC", L"說明：還原前會列出筆數與既有檔案數並要求確認；PC 上已存在的同名檔案不會被覆蓋，而是先更名為「原檔名.bak_YYYYMMDD_HHMMSS」（同資料夾）再寫入還原的檔案，這些 .bak_ 檔案不會自動刪除，確認無誤後請自行刪除。還原不會刪除任何多餘的檔案。7z 備份還原時需要 7-Zip（7z.exe）。寫入 Program Files／ProgramData 需系統管理員權限。", SS_LEFT, 20, 504, 860, 80, ID_R_HINT);
 
-    // 2 排程
-    Chk(2, L"啟用自動備份排程", 20, 54, 300, ID_S_EN);
-    Lbl(2, L"頻率", 20, 94, 60); Cmb(2, 90, 94, 110, ID_S_MODE); Lbl(2, L"星期", 230, 94, 60); Cmb(2, 290, 94, 100, ID_S_DAY);
-    Lbl(2, L"時", 430, 94, 30); Cmb(2, 460, 94, 70, ID_S_HH); Lbl(2, L"分", 560, 94, 30); Cmb(2, 590, 94, 70, ID_S_MM);
-    Mk(2, L"STATIC", L"", SS_LEFT, 20, 144, 860, 24, ID_S_NEXT); Mk(2, L"STATIC", L"", SS_LEFT, 20, 174, 860, 24, ID_S_LAST);
-    Chk(2, L"隨 Windows 開機自動啟動（啟動後隱藏在系統匣）", 20, 218, 520, ID_S_AUTO);
-    Btn(2, L"儲存排程", 20, 264, 130, ID_S_SAVE, kOrange); Btn(2, L"立即執行一次", 158, 264, 150, ID_S_RUN, kBlue);
-    Mk(2, L"STATIC", L"說明：排程由本程式內建執行（每 20 秒檢查）。啟用排程時，按右上角關閉會縮到系統匣繼續待命；若電腦在排定時間關機或睡眠，開機或喚醒後會補跑一次（每日 24 小時內、每週 7 天內）。排程備份使用「備份」頁目前的設定。", SS_LEFT, 20, 322, 860, 100, ID_S_HELP);
+    // 2 排程（Windows 工作排程器）
+    Lbl(2, L"頻率", 20, 54, 60); Rad(2, L"每日", 90, 55, 80, ID_S_DAILY, true); Rad(2, L"每週", 180, 55, 80, ID_S_WEEKLY, false);
+    Lbl(2, L"星期", 290, 54, 60); Cmb(2, 350, 54, 100, ID_S_DAY);
+    Lbl(2, L"時", 490, 54, 30); Cmb(2, 520, 54, 70, ID_S_HH); Lbl(2, L"分", 620, 54, 30); Cmb(2, 650, 54, 70, ID_S_MM);
+    Btn(2, L"建立／更新排程工作", 20, 108, 230, ID_S_CREATE, kOrange); Btn(2, L"移除排程工作", 258, 108, 170, ID_S_DELETE, kRed); Btn(2, L"重新整理狀態", 436, 108, 170, ID_S_REFRESH, kTeal); Btn(2, L"開啟工作排程器", 614, 108, 170, ID_S_OPENMMC, kPurple);
+    Mk(2, L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 20, 166, 860, 24, ID_S_STATE); Mk(2, L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 20, 196, 860, 24, ID_S_TRIG);
+    Mk(2, L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 20, 226, 860, 24, ID_S_NEXT); Mk(2, L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 20, 256, 860, 24, ID_S_LAST);
+    Chk(2, L"隨 Windows 開機自動啟動（啟動後隱藏在系統匣）", 20, 310, 520, ID_S_AUTO);
+    Mk(2, L"STATIC", L"排程以『已儲存』的備份設定執行，請先在備份頁按儲存設定。\r\n\r\n說明：排程由 Windows 工作排程器執行（工作名稱 config-md_backup，可用 taskschd.msc 檢視），本程式不需要常駐；到時間會以 config-md_backup_x64.exe --backup 在背景無視窗備份，結果寫入記錄檔（日誌頁可開啟）。電腦在排定時間關機或睡眠時，下次開機／喚醒後會盡快補跑。關閉主視窗即結束程式（排程不受影響）；「開機自動啟動」只是開機後把本程式放在系統匣待命，與排程無關，立即套用。", SS_LEFT, 20, 360, 860, 150, ID_S_HELP);
 
     // 3 日誌
-    g_envList = Lst(3, 20, 46, 860, 300, ID_L_ENVLIST, { { L"狀態", 90 }, { L"檢查項目", 170 }, { L"結果", 270 }, { L"修正指令", 310 } });
+    g_envList = Lst(3, 20, 46, 860, 300, ID_L_ENVLIST, { { L"狀態", 90 }, { L"檢查項目", 210 }, { L"結果", 240 }, { L"修正指令", 310 } });
     g_logEdit = Mk(3, L"EDIT", L"", WS_BORDER | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_TABSTOP, 20, 354, 860, 182, ID_L_EDIT);
     SendMessageW(g_logEdit, EM_SETLIMITTEXT, 4 * 1024 * 1024, 0);
     Btn(3, L"清除顯示", 20, 546, 120, ID_L_CLEAR, kGray); Btn(3, L"開啟記錄檔", 148, 546, 140, ID_L_OPENLOG, kPurple); Btn(3, L"開啟備份資料夾", 296, 546, 160, ID_L_OPENDEST, kBlue);
     Btn(3, L"檢查環境", 464, 546, 140, ID_L_ENV, kTeal); Btn(3, L"複製結果", 612, 546, 140, ID_L_COPY, kOrange);
 
     // 4 關於
-    if ((g_bmpLogo = LoadPngRes(2, 128, 128)) != nullptr) {
-        HWND lg = Mk(4, L"STATIC", L"", SS_BITMAP | SS_CENTERIMAGE, 40, 90, 128, 128, 0);
-        SendMessageW(lg, STM_SETIMAGE, IMAGE_BITMAP, reinterpret_cast<LPARAM>(g_bmpLogo));
-    }
-    // 右下角 Bob.tw 標誌（RCDATA 3，206x256 縮為 153x190，靠右下對齊）
-    if ((g_bmpBob = LoadPngRes(3, 153, 190)) != nullptr) {
-        HWND lg = Mk(4, L"STATIC", L"", SS_BITMAP | SS_CENTERIMAGE, 727, 396, 153, 190, 0);
-        SendMessageW(lg, STM_SETIMAGE, IMAGE_BITMAP, reinterpret_cast<LPARAM>(g_bmpBob));
-    }
+    // 左側標誌與右下角 Bob.tw 標誌已烘焙進「關於」頁底圖（BuildPageBg），避免靜態控制項蓋出灰底
+    g_bmpBgWm = BuildPageBg(false); g_bmpBgAbout = BuildPageBg(true);
+    if (g_bmpBgWm) g_brBgWm = CreatePatternBrush(g_bmpBgWm);
+    if (g_bmpBgAbout) g_brBgAbout = CreatePatternBrush(g_bmpBgAbout);
     g_aboutText.push_back(Mk(4, L"STATIC", L"config-md_backup（AI 工具設定檔備份與還原工具）", SS_LEFT, 190, 90, 680, 26, 0));
     g_aboutText.push_back(Mk(4, L"STATIC", (L"版本：" + wstring(APP_VER)).c_str(), SS_LEFT, 190, 122, 680, 26, 0));
     g_aboutText.push_back(Mk(4, L"STATIC", L"作者：嘸用", SS_LEFT, 190, 154, 680, 26, 0));
-    g_aboutText.push_back(Mk(4, L"SysLink", L"GitHub：<a href=\"https://github.com/mybobtw\">https://github.com/mybobtw</a>", WS_TABSTOP, 190, 186, 680, 26, ID_A_LINK1));
-    g_aboutText.push_back(Mk(4, L"SysLink", L"授權：凡用於推廣 <a href=\"https://web.ija.one\">https://web.ija.one</a> 者，形式不限，", WS_TABSTOP, 190, 218, 680, 26, ID_A_LINK2));
+    g_aboutText.push_back(Mk(4, L"SysLink", L"GitHub：<a href=\"https://github.com/mybobtw\">https://github.com/mybobtw</a>", WS_TABSTOP | 0x0001 /*LWS_TRANSPARENT*/, 190, 186, 680, 26, ID_A_LINK1));
+    g_aboutText.push_back(Mk(4, L"SysLink", L"授權：凡用於推廣 <a href=\"https://web.ija.one\">https://web.ija.one</a> 者，形式不限，", WS_TABSTOP | 0x0001 /*LWS_TRANSPARENT*/, 190, 218, 680, 26, ID_A_LINK2));
     g_aboutText.push_back(Mk(4, L"STATIC", L"所有檔案皆可自由使用、修改與散佈。", SS_LEFT, 190, 250, 680, 26, 0));
     g_aboutText.push_back(Mk(4, L"STATIC", L"安全提醒：備份內含 .env 的 API 金鑰與帳號資訊，請勿放在 OneDrive／雲端同步資料夾。", SS_LEFT, 40, 310, 830, 26, 0));
 
-    ComboAdd(ID_S_MODE, L"每日"); ComboAdd(ID_S_MODE, L"每週");
     for (const wchar_t* d : { L"週日", L"週一", L"週二", L"週三", L"週四", L"週五", L"週六" }) ComboAdd(ID_S_DAY, d);
     for (int i = 0; i < 24; i++) { wchar_t b[8]; swprintf_s(b, L"%02d", i); ComboAdd(ID_S_HH, b); }
     for (int i = 0; i < 60; i++) { wchar_t b[8]; swprintf_s(b, L"%02d", i); ComboAdd(ID_S_MM, b); }
     SetChecked(ID_R_ORIG, true);
     EnumChildWindows(g_wnd, [](HWND c, LPARAM) -> BOOL { SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(g_font), TRUE); return TRUE; }, 0);
-    LoadCfgToUi(); DoDetect(false); RefreshBackups(); RefreshSched(); RunEnvCheck(); ShowPage(0);
+    LoadCfgToUi(); DoDetect(false); RefreshBackups(); RunEnvCheck(); ShowPage(0);
+    SetTxt(ID_S_STATE, L"工作狀態：（按「重新整理狀態」或切換到本頁時查詢）");
+    g_saved = g_cfg; g_uiReady = true; UpdateDirty();
+    if (GetFileAttributesW(g_xmlPath.c_str()) == INVALID_FILE_ATTRIBUTES) SetStatusText(L"尚未建立設定檔，請在備份頁按「儲存設定」");
 }
 
 static void DrawBtn(DRAWITEMSTRUCT* d) {
@@ -713,7 +818,7 @@ static void DrainLog() {
 }
 
 static void UiTick() {
-    DrainLog();
+    DrainLog(); TrayUpdate();
     if (g_busy) {
         int d = g_progDone, t = g_progTotal;
         int pos = t > 0 ? static_cast<int>(static_cast<long long>(d) * 1000 / t) : 0;
@@ -726,24 +831,31 @@ static void UiTick() {
 static void DoExit() {
     g_exiting = true; g_cancel = true;
     if (g_workerH) WaitForSingleObject(g_workerH, 5000);
-    if (g_wnd) { ReadUiToCfg(); }
-    SaveCfg();
     Shell_NotifyIconW(NIM_DELETE, &g_nid);
-    if (g_bmpLogo) DeleteObject(g_bmpLogo);
-    if (g_bmpBob) DeleteObject(g_bmpBob);
+    if (g_brBgWm) DeleteObject(g_brBgWm);
+    if (g_brBgAbout) DeleteObject(g_brBgAbout);
+    if (g_bmpBgWm) DeleteObject(g_bmpBgWm);
+    if (g_bmpBgAbout) DeleteObject(g_bmpBgAbout);
     Log(L"程式結束");
     ExitProcess(0);
 }
 static void RequestExit() {
     if (g_busy && MessageBoxW(g_wnd, L"目前有備份／還原進行中，確定要結束嗎？（會取消進行中的工作）", L"結束", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+    if (IsDirty()) {   // 未儲存的備份設定：詢問一次
+        if (!IsWindowVisible(g_wnd)) ShowMain();
+        int r = MessageBoxW(g_wnd, L"備份設定尚未儲存。\r\n\r\n是：儲存後結束\r\n否：不儲存直接結束\r\n取消：返回", L"結束", MB_YESNOCANCEL | MB_ICONQUESTION);
+        if (r == IDCANCEL) return;
+        if (r == IDYES && !DoSave()) return;
+    }
     DoExit();
 }
 
 static void SetRestorePath(const wstring& p) { g_restorePath = p; SetTxt(ID_R_SEL, p.empty() ? wstring(L"（尚未選擇）") : p); }
 
-static void OnCommand(int id, int ev) {
+static void OnCommand(int id, int /*ev*/) {
     switch (id) {
-    case ID_B_RUN: StartBackup(false); break;
+    case ID_B_RUN: StartBackup(); break;
+    case ID_B_SAVE: DoSave(); break;
     case ID_B_CANCEL: case ID_R_CANCEL: if (g_busy) { g_cancel = true; SetStatusText(L"正在取消…"); } break;
     case ID_B_REDETECT: ReadUiToCfg(); DoDetect(true); SetStatusText(L"已重新偵測"); break;
     case ID_B_OPEN: case ID_L_OPENDEST: { wstring d = Txt(ID_B_DEST); cb::MkDirs(d); OpenPath(d); break; }
@@ -755,44 +867,54 @@ static void OnCommand(int id, int ev) {
         if (g_cfg.projects.size() >= 99) { SetStatusText(L"專案數量已達上限（99）"); break; }
         for (auto& q : g_cfg.projects) if (cb::CmpPath(q, p) == 0) { SetStatusText(L"此專案已在清單中"); return; }
         g_cfg.projects.push_back(p); SendMessageW(H(ID_B_PROJ), LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(p.c_str()));
-        ReadUiToCfg(); SaveCfg(); DoDetect(false); SetStatusText(L"已新增專案：" + p); break; }
+        ReadUiToCfg(); DoDetect(false); SetStatusText(L"已新增專案：" + p + L"（尚未儲存）"); break; }
     case ID_B_PDEL: {
         int s = static_cast<int>(SendMessageW(H(ID_B_PROJ), LB_GETCURSEL, 0, 0));
         if (s < 0 || s >= static_cast<int>(g_cfg.projects.size())) { SetStatusText(L"請先在清單選取要移除的專案"); break; }
         g_cfg.projects.erase(g_cfg.projects.begin() + s); SendMessageW(H(ID_B_PROJ), LB_DELETESTRING, static_cast<WPARAM>(s), 0);
-        ReadUiToCfg(); SaveCfg(); DoDetect(false); SetStatusText(L"已移除"); break; }
+        ReadUiToCfg(); DoDetect(false); SetStatusText(L"已移除（尚未儲存）"); break; }
     case ID_R_REFRESH: RefreshBackups(); SetStatusText(L"已重新整理備份清單"); break;
     case ID_R_PICKARC: { wstring p; if (PickArchive(g_wnd, p)) SetRestorePath(p); break; }
     case ID_R_PICKDIR: { wstring p; if (PickFolder(g_wnd, p)) SetRestorePath(p); break; }
     case ID_R_ALTBROWSE: { wstring p; if (PickFolder(g_wnd, p)) { SetTxt(ID_R_ALTDIR, p); SetChecked(ID_R_ALT, true); SetChecked(ID_R_ORIG, false); } break; }
     case ID_R_RUN: StartRestore(); break;
-    case ID_S_MODE: if (ev == CBN_SELCHANGE) EnableWindow(H(ID_S_DAY), ComboSel(ID_S_MODE) == 1); break;
-    case ID_S_SAVE: {
-        g_cfg.schedEn = Checked(ID_S_EN);
-        g_cfg.sched.mode = max(0, ComboSel(ID_S_MODE)); g_cfg.sched.weekday = max(0, ComboSel(ID_S_DAY)); g_cfg.sched.hh = max(0, ComboSel(ID_S_HH)); g_cfg.sched.mm = max(0, ComboSel(ID_S_MM));
-        g_cfg.lastRun = cb::LocalNow();   // 儲存時不立即補跑
-        AutoSet(Checked(ID_S_AUTO));
-        ReadUiToCfg(); SaveCfg(); RefreshSched(); TrayUpdate();
-        SetStatusText(g_cfg.schedEn ? L"排程已儲存並啟用" : L"排程已儲存（未啟用）"); break; }
-    case ID_S_RUN: StartBackup(false); break;
+    case ID_S_DAILY: case ID_S_WEEKLY: EnableWindow(H(ID_S_DAY), Checked(ID_S_WEEKLY)); break;
+    case ID_S_AUTO: AutoSet(Checked(ID_S_AUTO)); SetStatusText(Checked(ID_S_AUTO) ? L"已設定開機自動啟動" : L"已取消開機自動啟動"); break;
+    case ID_S_OPENMMC: ShellExecuteW(g_wnd, L"open", L"taskschd.msc", nullptr, nullptr, SW_SHOWNORMAL); SetStatusText(L"已開啟工作排程器，請在「工作排程器程式庫」找 config-md_backup"); break;
+    case ID_S_REFRESH: RefreshTask(); SetStatusText(L"已重新整理排程工作狀態"); break;
+    case ID_S_CREATE: {
+        cb::TaskSpec t; t.sched = UiSched(); t.exePath = g_exePath; t.workDir = g_exePath.substr(0, g_exePath.rfind(L'\\'));
+        t.name = cb::kTaskName; t.userId = cb::CurrentUserId(); t.startDate = cb::TodayDate();
+        HCURSOR oc = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+        bool ok = cb::CreateTask(t, cb::kTaskName, [](const wstring& m) { Log(m); });
+        SetCursor(oc);
+        if (!ok) { SetStatusText(L"建立排程工作失敗，詳見日誌頁"); break; }
+        Log(wstring(L"[排程] 已建立／更新排程工作 ") + cb::kTaskName + L"：" + cb::DescribeTrigger(t.sched));
+        bool kept = SaveSchedToXml(t.sched);
+        if (!kept) { g_cfg.sched = t.sched; Log(L"[排程] 尚無已儲存的設定檔，排程頁預填值未寫入（請先在備份頁按「儲存設定」）"); }
+        RefreshTask();
+        SetStatusText(L"排程工作已建立／更新：" + cb::DescribeTrigger(t.sched) + L"（以已儲存的備份設定執行）"); break; }
+    case ID_S_DELETE: {
+        HCURSOR oc = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+        bool ok = cb::DeleteTask(cb::kTaskName, [](const wstring& m) { Log(m); });
+        SetCursor(oc);
+        if (ok) Log(wstring(L"[排程] 已移除排程工作 ") + cb::kTaskName);
+        RefreshTask();
+        SetStatusText(ok ? L"排程工作已移除" : L"移除排程工作失敗（工作可能不存在），詳見日誌頁"); break; }
     case ID_L_CLEAR: SetWindowTextW(g_logEdit, L""); break;
     case ID_L_OPENLOG: OpenPath(g_logPath); break;
     case ID_L_ENV: RunEnvCheck(); SetStatusText(EnvHasProblem(g_env) ? L"環境檢查：發現問題，請見上方表格標示 ✘／⚠ 的項目" : L"環境檢查：全部通過"); break;
     case ID_L_COPY: CopyEnvRows(); SetStatusText(L"已複製環境檢查結果（Tab 分隔）到剪貼簿"); break;
     case ID_TRAY_SHOW: ShowMain(); break;
-    case ID_TRAY_RUN: StartBackup(false); break;
+    case ID_TRAY_RUN: StartBackup(); break;
     case ID_TRAY_EXIT: RequestExit(); break;
     default: break;
     }
+    if (id >= ID_B_G0 && id <= ID_B_EXCL) UpdateDirty();   // 備份頁欄位變動 → 更新「設定尚未儲存」提示
 }
 
-static void OnClose() {
+static void OnClose() {   // 排程改由 Windows 工作排程器執行：關閉視窗即結束程式（最小化才縮到系統匣）
     if (g_exiting) return;
-    if (g_cfg.schedEn) {   // 排程啟用：縮到系統匣繼續待命
-        ShowWindow(g_wnd, SW_HIDE);
-        if (!g_trayBalloonShown) { g_trayBalloonShown = true; Balloon(L"仍在背景執行", L"已縮到系統匣，持續進行排程備份；要結束請在圖示上按右鍵選「結束」。"); }
-        return;
-    }
     RequestExit();
 }
 
@@ -812,12 +934,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_CREATE:
         g_wnd = h; BuildUi(); TrayAdd();
-        SetTimer(h, ID_TM_UI, 300, nullptr); SetTimer(h, ID_TM_SCHED, 20000, nullptr);
+        SetTimer(h, ID_TM_UI, 300, nullptr);
         return 0;
     case WM_TIMER:
         if (w == ID_TM_UI) UiTick();
-        else if (w == ID_TM_SCHED) SchedTick();
-        else if (w == ID_TM_RESUME) { KillTimer(h, ID_TM_RESUME); SchedTick(); }
         return 0;
     case WM_APP_DONE: OnJobDone(); return 0;
     case WM_APP_LOG: DrainLog(); return 0;
@@ -826,15 +946,20 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (LOWORD(l) == WM_LBUTTONDBLCLK || LOWORD(l) == WM_LBUTTONUP) ShowMain();
         else if (LOWORD(l) == WM_RBUTTONUP || LOWORD(l) == WM_CONTEXTMENU) TrayMenu();
         return 0;
-    case WM_POWERBROADCAST:
-        if (w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND) SetTimer(h, ID_TM_RESUME, 5000, nullptr);   // 喚醒後重新檢查排程
-        return TRUE;
     case WM_SIZE:
-        if (w == SIZE_MINIMIZED && g_cfg.schedEn) ShowWindow(h, SW_HIDE);
+        if (w == SIZE_MINIMIZED) ShowWindow(h, SW_HIDE);   // 最小化 → 縮到系統匣
         return 0;
     case WM_CLOSE: OnClose(); return 0;
     case WM_ENDSESSION: if (w) DoExit(); return 0;
     case WM_DESTROY: PostQuitMessage(0); return 0;
+    case WM_ERASEBKGND: {
+        HBITMAP bg = (g_tab && TabCtrl_GetCurSel(g_tab) == 4) ? g_bmpBgAbout : g_bmpBgWm;
+        if (!bg) break;
+        HDC mem = CreateCompatibleDC(reinterpret_cast<HDC>(w));
+        HGDIOBJ old = SelectObject(mem, bg);
+        BitBlt(reinterpret_cast<HDC>(w), 0, 0, 900, 620, mem, 0, 0, SRCCOPY);   // 子控制項已由 WS_CLIPCHILDREN 排除
+        SelectObject(mem, old); DeleteDC(mem);
+        return 1; }
     case WM_NOTIFY: {
         NMHDR* nh = reinterpret_cast<NMHDR*>(l);
         if ((nh->idFrom == ID_A_LINK1 || nh->idFrom == ID_A_LINK2) && (nh->code == NM_CLICK || nh->code == NM_RETURN)) {
@@ -868,8 +993,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0; }
         if (nh->idFrom == ID_TAB && nh->code == TCN_SELCHANGE) {
             int pg = TabCtrl_GetCurSel(g_tab); ShowPage(pg);
+            InvalidateRect(g_wnd, nullptr, TRUE);   // 關於頁與其他頁底圖不同，整頁重畫
             if (pg == 1) RefreshBackups();
-            if (pg == 2) RefreshSched();
+            if (pg == 2 && !g_taskQueried) { g_taskQueried = true; RefreshTask(); }
             return 0; }
         if (nh->idFrom == ID_R_LIST && nh->code == LVN_ITEMCHANGED && (reinterpret_cast<NMLISTVIEW*>(l)->uChanged & LVIF_STATE) && (reinterpret_cast<NMLISTVIEW*>(l)->uNewState & LVIS_SELECTED)) {
             int i = LvSel(ID_R_LIST);
@@ -897,9 +1023,13 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         SetBkMode(dc, TRANSPARENT);
         bool ab = false; for (HWND x : g_aboutText) if (x == c) ab = true;
         int cid = GetDlgCtrlID(c);
-        COLORREF clr = c == g_status ? RGB(180, 60, 0) : ab ? RGB(0, 0, 0) : (cid == ID_B_CUR || cid == ID_R_SEL) ? RGB(16, 110, 50) : (cid == ID_S_NEXT || cid == ID_S_LAST) ? RGB(160, 70, 10) : RGB(20, 60, 140);
+        COLORREF clr = c == g_status ? RGB(180, 60, 0) : ab ? RGB(0, 0, 0) : (cid == ID_B_CUR || cid == ID_R_SEL) ? RGB(16, 110, 50) : cid == ID_B_DIRTY ? RGB(196, 43, 28) : (cid == ID_S_STATE || cid == ID_S_TRIG || cid == ID_S_NEXT || cid == ID_S_LAST) ? RGB(160, 70, 10) : RGB(20, 60, 140);
         SetTextColor(dc, clr);
-        return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_BTNFACE)); }
+        HBRUSH br = (TabCtrl_GetCurSel(g_tab) == 4) ? g_brBgAbout : g_brBgWm;   // 圖樣筆刷對齊父視窗座標＝與底圖無縫相接（透明效果）
+        if (!br) return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_BTNFACE));
+        RECT cr; GetWindowRect(c, &cr); MapWindowPoints(nullptr, h, reinterpret_cast<POINT*>(&cr), 1);
+        SetBrushOrgEx(dc, -cr.left, -cr.top, nullptr);
+        return reinterpret_cast<LRESULT>(br); }
     case WM_COMMAND: OnCommand(LOWORD(w), HIWORD(w)); return 0;
     default: break;
     }
@@ -924,6 +1054,18 @@ static std::string SmokeGet(const wstring& p) {
     if (!cb::ReadStable(p, d, m, e)) return "<<missing>>";
     return std::string(d.begin(), d.end());
 }
+// 無視窗備份（--backup）：載入已儲存的設定 → 備份 → 清理；不建立視窗／系統匣、不顯示任何訊息框
+static int HeadlessMain() {
+    Log(L"[排程] --backup 啟動，版本 " APP_VER);
+    try {
+        if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) Log(L"CoInitializeEx 失敗");
+        cb::LoadResult lr = LoadCfg();
+        if (lr == cb::LoadResult::Bad) { Log(L"[排程] 失敗：設定檔格式錯誤，不執行備份（結束碼 2）；請在備份頁重新儲存設定"); return cb::kExitFatal; }
+        if (lr == cb::LoadResult::Missing) Log(L"[排程] 尚無已儲存的設定檔，使用預設設定（請先在備份頁按「儲存設定」）");
+        return cb::RunHeadlessBackup(cb::RealEnv(), g_cfg, cb::kJobMutexName, [](const wstring& m) { Log(m); });
+    } catch (...) { Log(L"[排程] 失敗：發生例外（結束碼 2）"); return cb::kExitFatal; }
+}
+
 static int SmokeMain() {
     wchar_t t[MAX_PATH]; GetTempPathW(MAX_PATH, t);
     wstring root = cb::NormAbs(wstring(t) + L"config-md_backup_smoke\\work");
@@ -973,7 +1115,7 @@ static int SmokeMain() {
     }
     {   // 設定檔存取往返（暫存資料夾，不碰真實設定）
         cb::Settings a; a.dest = root + L"\\d&e<中文>\"'"; a.keep = 7; a.sevenZip = false; a.haveGroups = true; a.groups[2] = false;
-        a.projects = { L"C:\\p&1", L"D:\\專案 \"x\"" }; a.schedEn = true; a.sched.mode = 1; a.sched.weekday = 3; a.sched.hh = 22; a.sched.mm = 5; a.lastRun = 123456789012345ULL;
+        a.projects = { L"C:\\p&1", L"D:\\專案 \"x\"" }; a.sched.mode = 1; a.sched.weekday = 3; a.sched.hh = 22; a.sched.mm = 5;
         wstring xp = root + L"\\settings_smoke.xml"; DWORD e = 0;
         cb::Settings b; b.dest = L"x";
         bool sv = cb::SaveSettings(xp, a, e);
@@ -981,8 +1123,16 @@ static int SmokeMain() {
         WIN32_FIND_DATAW fd; HANDLE fh = FindFirstFileW((root + L"\\*.ini*").c_str(), &fd);
         chk(fh == INVALID_HANDLE_VALUE, L"settings save must not create .ini");
         if (fh != INVALID_HANDLE_VALUE) FindClose(fh);
-        chk(b.dest == a.dest && b.keep == 7 && !b.sevenZip && !b.groups[2] && b.groups[0] && b.projects == a.projects && b.schedEn &&
-            b.sched.mode == 1 && b.sched.weekday == 3 && b.sched.hh == 22 && b.sched.mm == 5 && b.lastRun == a.lastRun && b.exclude == a.exclude, L"settings roundtrip values");
+        chk(b.dest == a.dest && b.keep == 7 && !b.sevenZip && !b.groups[2] && b.groups[0] && b.projects == a.projects &&
+            b.sched.mode == 1 && b.sched.weekday == 3 && b.sched.hh == 22 && b.sched.mm == 5 && b.exclude == a.exclude, L"settings roundtrip values");
+    }
+    {   // 無視窗備份（--backup 本體）：假環境、資料夾格式、獨立的 Mutex 名稱，不碰真實設定與排程
+        cb::Settings hs; hs.dest = root + L"\\hdest"; hs.sevenZip = false; hs.keep = 0; hs.haveGroups = true; hs.projects = { proj };
+        wstring mx = L"Local\\config-md_backup_x64_smoke_" + std::to_wstring(GetCurrentProcessId());
+        chk(cb::RunHeadlessBackup(env, hs, mx.c_str(), [](const wstring& s) { Log(s); }) == cb::kExitOk, L"headless backup exit 0");
+        chk(cb::ListBackups(hs.dest).size() == 1, L"headless backup output");
+        cb::TaskSpec ts; ts.exePath = L"C:\\x\\a.exe"; ts.workDir = L"C:\\x"; ts.startDate = L"2026-01-02";
+        chk(cb::BuildTaskXml(ts).find(L"<Arguments>--backup</Arguments>") != wstring::npos, L"task xml");
     }
     cb::RmTree(root);
     Log(ok ? L"smoke ok" : L"smoke FAILED");
@@ -995,11 +1145,13 @@ int WINAPI wWinMain(_In_ HINSTANCE hi, _In_opt_ HINSTANCE, _In_ PWSTR, _In_ int)
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     g_uiTid = GetCurrentThreadId();
     int argc = 0; LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    for (int i = 1; argv && i < argc; i++) { if (!wcscmp(argv[i], L"--tray")) g_trayStart = true; else if (!wcscmp(argv[i], L"--smoke")) g_smoke = true; }
+    for (int i = 1; argv && i < argc; i++) { if (!wcscmp(argv[i], L"--tray")) g_trayStart = true; else if (!wcscmp(argv[i], L"--smoke")) g_smoke = true; else if (!wcscmp(argv[i], L"--backup")) g_backupMode = true; }
     if (argv) LocalFree(argv);
     InitDataDir();
     SetUnhandledExceptionFilter(UnhandledFilter); std::set_terminate(TerminateHandler);
     if (g_smoke) { if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) Log(L"CoInitializeEx 失敗"); return SmokeMain(); }
+
+    if (g_backupMode) return HeadlessMain();
 
     HANDLE mtx = CreateMutexW(nullptr, TRUE, L"Local\\config-md_backup_x64_single");
     if (mtx && GetLastError() == ERROR_ALREADY_EXISTS) {   // 已有實例：喚醒它後結束
