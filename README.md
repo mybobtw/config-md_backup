@@ -36,6 +36,10 @@ build.bat deps     :: 檢查 x64 與無 vcruntime／msvcp／ucrt 相依
 
 需要 Visual Studio（含 C++ x64 工具）。不需數位簽章。以 `/MT` 靜態連結，執行時不需安裝 VC++ 可轉散布套件。
 
+## 下載
+
+預先建置的 `config-md_backup_x64.exe` 發佈於本儲存庫的 GitHub Releases（版本號格式 `YYYYMMDD_HHMMSS`）。程式未經數位簽章，SmartScreen 可能顯示警告。
+
 ## 外部相依：7-Zip
 7z 備份與還原 .7z 需要 7-Zip 的命令列 `7z.exe`（資料夾格式與舊版 .zip 還原不需要）。程式依序尋找：登錄 `HKLM`／`HKCU` 的 `Software\7-Zip` 的 `Path64`／`Path` → `%ProgramFiles%\7-Zip\7z.exe` → PATH。找不到時「日誌」頁環境檢查表格顯示問題與安裝指令：
 
