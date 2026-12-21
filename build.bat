@@ -3,9 +3,6 @@ chcp 65001 >nul
 setlocal
 rem Usage: build.bat | build.bat test | build.bat lint | build.bat deps   (ASCII only: cmd mis-parses UTF-8 bat files)
 set MODE=%1
-for /f %%i in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd_HHmmss"') do set VER=%%i
-set /a V2=1%VER:~4,4%-10000, V3=1%VER:~9,4%-10000, V4=1%VER:~13,2%-100
-set VERNUM=%VER:~0,4%,%V2%,%V3%,%V4%
 
 rem find vcvars64.bat: vswhere first, then the fixed VS18 path
 set VCV=
@@ -18,6 +15,12 @@ if not defined VCV goto :novs
 call "%VCV%" >nul 2>nul || exit /b 1
 
 if not exist build mkdir build
+rem timestamp via tiny C helper
+if not exist build\t mkdir build\t
+cl /nologo /O1 /Fo:build\t\ /Fe:build\ts.exe tools\ts.c >nul || exit /b 1
+for /f %%i in ('build\ts.exe') do set VER=%%i
+set /a V2=1%VER:~4,4%-10000, V3=1%VER:~9,4%-10000, V4=1%VER:~13,2%-100
+set VERNUM=%VER:~0,4%,%V2%,%V3%,%V4%
 set CFLAGS=/nologo /EHsc /O2 /MT /W4 /WX /sdl /guard:cf /utf-8 /std:c++17 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_WIN32_WINNT=0x0A00 /DWINVER=0x0A00
 set SRCS=src\zip.cpp src\engine.cpp src\settings.cpp src\task.cpp src\headless.cpp
 

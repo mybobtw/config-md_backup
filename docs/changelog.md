@@ -1,5 +1,10 @@
 # 變更記錄
 
+## 變更：建置不使用 PowerShell
+- `build.bat` 的版本時間戳記原本呼叫 `powershell Get-Date`；改為先以 `cl` 編譯 `tools\ts.c` 成 `build\ts.exe`，由它輸出本機時間 `YYYYMMDD_HHMMSS`。版本計算移到 `vcvars64.bat` 之後。建置流程不再呼叫任何 PowerShell。
+- `tools\make-ico.ps1` 仍為 PowerShell，僅用於重新產生圖示，不屬於 `build.bat`。
+- 確認單一執行個體：具名 Mutex `Local\config-md_backup_x64_single`；重複啟動時喚醒既有視窗後結束（實測連續啟動三次只剩一個行程）。
+
 ## 變更：備份頁「儲存設定」、取消自動儲存；排程改用 Windows 工作排程器
 - 備份頁新增「儲存設定」按鈕（深青綠）。移除所有自動儲存（勾選、離開欄位、新增／移除專案、開始備份、結束、登出）；設定只在按鈕（或結束詢問選「是」）時寫入 `config-md_backup.xml`。新增未儲存偵測：按鈕旁顯示「● 設定尚未儲存」；關閉／結束時有未儲存變更詢問一次（是＝儲存、否＝不儲存、取消）。一鍵備份使用畫面值但不寫檔；狀態列顯示「設定已儲存」或失敗原因。
 - 移除內建排程：20 秒計時器、`SchedTick`、喚醒補跑、`sched_last`／補跑、「立即執行一次」、引擎排程數學（`LocalNow`／`LatestSlot`／`NextSlot`／`SchedDue`／`FmtLocal`）與測試 U6、設定的 `schedEn`／`lastRun`（XML 舊屬性 `enabled`／`last` 讀入時忽略）。

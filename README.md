@@ -35,7 +35,7 @@ build.bat lint     :: /analyze 靜態分析
 build.bat deps     :: 檢查 x64 與無 vcruntime／msvcp／ucrt 相依
 ```
 
-需要 Visual Studio（含 C++ x64 工具）。不需數位簽章。以 `/MT` 靜態連結，執行時不需安裝 VC++ 可轉散布套件。
+需要 Visual Studio（含 C++ x64 工具）。建置不使用 PowerShell（時間戳記由 `tools\ts.c` 產生）。不需數位簽章。以 `/MT` 靜態連結，執行時不需安裝 VC++ 可轉散布套件。
 
 ## 下載
 

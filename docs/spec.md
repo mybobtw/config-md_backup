@@ -3,6 +3,7 @@
 ## 技術
 - C++17 Win32、MSVC x64、`/MT` 靜態 CRT；唯一的外部相依為 7-Zip 命令列 `7z.exe`（僅 7z 備份與 .7z 還原需要）。輸出 `build\config-md_backup_x64.exe`（檔名固定，版本不入檔名）。
 - 版本：VERSIONINFO 的檔案版本與產品版本為建置時間 `YYYYMMDD_HHMMSS`（數值版為 `YYYY,MMDD,HHMM,SS` 由 build.bat 計算）。
+- 建置流程不使用 PowerShell：版本時間戳記由 `tools\ts.c` 編成的 `build\ts.exe` 產生（`tools\make-ico.ps1` 僅用於重新產生圖示，不在建置流程中）。
 - `build.bat` 僅含 ASCII 與英文 `rem`：cmd 在 UTF-8 批次檔中處理非 ASCII 字元會誤判（沿用 replace-onedrive 的做法）。
 - 環境檢查（AGENTS.md 規則 5）不檢查 VC++ 執行階段與 tar：因為 `/MT` 且 .zip 讀取為自製實作，沒有這兩項相依；但新增「7-Zip（7z.exe）」檢查項目。
 
@@ -60,7 +61,7 @@
 備份頁偵測清單以 `NM_CUSTOMDRAW` 依群組著色（`kGroupText`／`kGroupBack` 常數：Claude 橘、Antigravity 藍、Gemini CLI 綠、VS Code 紫、專案灰）；選取列維持系統選取色。群組核取方塊文字色未著色（核取方塊的 WM_CTLCOLORBTN 在視覺樣式下不可靠）。
 
 ## 系統整合
-設定檔與日誌在執行檔旁（不可寫時 `%LOCALAPPDATA%\config-md_backup`）。單一執行個體：`Local\config-md_backup_x64_single`；備份工作互斥：`Local\config-md_backup_x64_job`。自動啟動：HKCU Run 值 `config-md_backup` = `"<exe>" --tray`。
+設定檔與日誌在執行檔旁（不可寫時 `%LOCALAPPDATA%\config-md_backup`）。單一執行個體：`Local\config-md_backup_x64_single`（重複啟動時以 `WM_APP_SHOW` 喚醒既有視窗後結束；既有視窗尚未建立時第二個實例直接結束）；備份工作互斥：`Local\config-md_backup_x64_job`。自動啟動：HKCU Run 值 `config-md_backup` = `"<exe>" --tray`。
 
 ## 設定檔（XML）
 - 位置：執行檔旁 `config-md_backup.xml`（不可寫入時 `%LOCALAPPDATA%\config-md_backup`）；UTF-8，含 XML 宣告。實作於 `src\settings.h/.cpp`（`cb::Settings`、`LoadSettings`、`SaveSettings`、`ParseSettingsXml`、`BuildSettingsXml`），使用 XmlLite（`xmllite.dll`，Windows 內建，不新增第三方相依）。
